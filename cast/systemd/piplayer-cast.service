@@ -1,0 +1,20 @@
+[Unit]
+Description=PiPlayer YouTube / YouTube Music cast receiver
+After=pipewire.service pipewire-pulse.service network-online.target
+Wants=pipewire.service pipewire-pulse.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/piplayer/piplayer.env
+Environment=NODE_ENV=production
+Environment=PIPLAYER_YTDLP=/opt/piplayer/cast/venv/bin/yt-dlp
+WorkingDirectory=/opt/piplayer/cast
+ExecStart=/usr/bin/node --max-http-header-size=131072 /opt/piplayer/cast/src/index.js
+Restart=always
+RestartSec=3
+KillMode=control-group
+TimeoutStopSec=8
+
+[Install]
+WantedBy=default.target

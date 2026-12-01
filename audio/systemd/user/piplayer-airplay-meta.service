@@ -1,0 +1,14 @@
+[Unit]
+Description=PiPlayer AirPlay now-playing writer
+After=piplayer-shairport.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStartPre=/usr/bin/install -d -m 0755 %t/piplayer
+ExecStart=/usr/bin/python3 -u /opt/piplayer/audio/airplay_meta.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

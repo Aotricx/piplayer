@@ -1,0 +1,45 @@
+[Unit]
+Description=PiPlayer orb (SDL2 KMSDRM nebula renderer)
+After=user@1000.service systemd-user-sessions.service
+Wants=user@1000.service
+# The orb owns tty1 and the display; a getty there would fight over the VT.
+Conflicts=getty@tty1.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=player
+Group=player
+SupplementaryGroups=video render input audio
+EnvironmentFile=-/etc/piplayer/piplayer.env
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=SDL_VIDEODRIVER=kmsdrm
+# DRM master decision: SDL2's kmsdrm driver opens /dev/dri/cardN directly (it does not use
+# logind/libseat). On a headless Lite system nothing else holds DRM master (no X/Wayland;
+# fbcon's in-kernel client never holds it), so the first userspace opener of the card node
+# becomes master, and that only needs read/write access to the node: group "video".
+# Therefore we do NOT use PAMName/logind sessions (extra failure modes, session scope
+# teardown) and do not run as root. We attach the service to tty1 (TTYPath + StandardInput=tty)
+# so the VT is owned by "player", the kernel console is reset/disallocated on start/stop,
+# and nothing else can be on the VT. If a stale master ever lingers, Restart=always recovers
+# as soon as the old process dies.
+TTYPath=/dev/tty1
+StandardInput=tty-force
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+StandardOutput=journal
+StandardError=journal
+# root-run (+): stop the fbcon cursor blinking behind the orb; harmless if absent.
+ExecStartPre=+-/bin/sh -c 'echo 0 > /sys/class/graphics/fbcon/cursor_blink'
+# Wait (bounded) for a DRM card with a connector so early boot / slow HDMI doesn't burn restarts.
+ExecStartPre=-/bin/sh -c 'i=0; while [ $i -lt 20 ] && ! ls /dev/dri/card* >/dev/null 2>&1; do sleep 0.5; i=$((i+1)); done'
+ExecStart=/opt/piplayer/orb/piplayer-orb
+Restart=always
+RestartSec=2
+KillMode=control-group
+TimeoutStopSec=5
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

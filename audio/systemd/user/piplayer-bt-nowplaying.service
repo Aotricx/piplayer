@@ -1,0 +1,13 @@
+[Unit]
+Description=PiPlayer Bluetooth (AVRCP) now-playing writer
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStartPre=/usr/bin/install -d -m 0755 %t/piplayer
+ExecStart=/usr/bin/python3 -u /opt/piplayer/audio/bt_nowplaying.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,42 @@
+#!/bin/bash
+# PiPlayer helper (run from your Mac or Linux machine).  ./piplayer <command>
+#   status    what's running on the Pi + what's playing
+#   logs      follow all PiPlayer logs live (Ctrl+C to stop)
+#   restart   restart the orb, cast receiver and AirPlay (music app state is kept)
+#   update    update yt-dlp now (fixes "YouTube won't play" after YouTube changes)
+#   code      show the YouTube "Link with TV code" codes
+#   ssh       open a shell on the Pi
+#   reboot    reboot the Pi
+#   build     build out/piplayer.img from config.env   (extra args: --config file)
+#   verify    check the built image against config.env
+#   flash     write out/piplayer.img to an SD card (macOS/Linux; or use Raspberry Pi Imager)
+# Host: <HOSTNAME from config.env>.local (override with PIPLAYER_HOST). SSH key: SSH_PUBKEY without .pub.
+set -euo pipefail
+cd "$(dirname "$0")"
+# shellcheck source=build/lib.sh
+. build/lib.sh
+pp_load_config "$(pp_config_path)"
+HOST="${PIPLAYER_HOST:-$PP_HOSTNAME.local}"
+SSH=(ssh -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new)
+[ -n "$PP_SSH_PUBKEY" ] && [ -f "${PP_SSH_PUBKEY%.pub}" ] && SSH+=(-i "${PP_SSH_PUBKEY%.pub}")
+SSH+=("player@$HOST")
+U='XDG_RUNTIME_DIR=/run/user/1000 systemctl --user'
+USER_UNITS='piplayer-cast piplayer-shairport piplayer-airplay-meta piplayer-bt-agent piplayer-bt-nowplaying pipewire pipewire-pulse wireplumber'
+
+cmd="${1:-status}"; [ $# -gt 0 ] && shift
+case "$cmd" in
+  status)
+    "${SSH[@]}" "systemctl --no-pager is-active piplayer-orb bluetooth | paste -sd' '; \
+      for u in $USER_UNITS; do printf '%-24s %s\n' \$u \"\$($U is-active \$u)\"; done; \
+      echo; cat /run/user/1000/piplayer/nowplaying-*.json 2>/dev/null; echo; uptime" ;;
+  logs)    "${SSH[@]}" "journalctl -f -n 50 -u piplayer-orb _UID=1000" ;;
+  restart) "${SSH[@]}" "sudo systemctl restart piplayer-orb; $U restart piplayer-cast piplayer-shairport" ;;
+  update)  "${SSH[@]}" "$U start piplayer-cast-update.service && $U status --no-pager piplayer-cast-update.service | tail -5" ;;
+  code)    "${SSH[@]}" "cat /run/user/1000/piplayer/cast-pairing-code.txt" ;;
+  ssh)     exec "${SSH[@]}" ;;
+  reboot)  "${SSH[@]}" "sudo reboot" || true ;;
+  build)   exec build/build.sh "$@" ;;
+  verify)  exec build/verify-image.sh "$@" ;;
+  flash)   exec build/flash.sh "$@" ;;
+  *)       sed -n '2,13p' "$0"; exit 1 ;;
+esac

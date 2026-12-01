@@ -1,0 +1,15 @@
+[Unit]
+Description=PiPlayer AirPlay receiver (shairport-sync)
+After=pipewire.service pipewire-pulse.service wireplumber.service
+Wants=pipewire-pulse.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/piplayer/piplayer.env
+ExecStart=/opt/piplayer/audio/piplayer-shairport
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

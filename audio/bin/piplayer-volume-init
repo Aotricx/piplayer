@@ -1,0 +1,22 @@
+#!/bin/bash
+# Give every sink we have never seen before an initial volume (default 80%),
+# exactly once. After that WirePlumber's own state remembers user changes.
+set -u
+VOL="${PIPLAYER_INITIAL_VOLUME:-80%}"
+STATE_DIR="${STATE_DIRECTORY:-${XDG_STATE_HOME:-$HOME/.local/state}/piplayer}"
+mkdir -p "$STATE_DIR"
+SEEN="$STATE_DIR/volume-initialised"
+touch "$SEEN"
+while true; do
+  while read -r _ name _; do
+    [ -n "$name" ] || continue
+    case "$name" in auto_null|*.monitor) continue ;; esac
+    grep -qxF -- "$name" "$SEEN" && continue
+    sleep 2   # let WirePlumber finish restoring/applying routes first
+    if pactl set-sink-volume "$name" "$VOL" && pactl set-sink-mute "$name" 0; then
+      echo "$name" >> "$SEEN"
+      echo "initial volume $VOL set on $name"
+    fi
+  done < <(pactl list short sinks 2>/dev/null)
+  sleep 5
+done

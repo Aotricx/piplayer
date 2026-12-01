@@ -1,0 +1,28 @@
+// PiPlayer shairport-sync config template. The name and run-dir placeholders are
+// filled in by piplayer-shairport at start. Debian's build is AirPlay 1 with the "pa"
+// backend (talks to pipewire-pulse).
+general = {
+  name = "@NAME@";
+  output_backend = "pa";
+  mdns_backend = "avahi";
+  port = 7000;
+  // a second phone can take over from the first instead of getting "busy"
+  allow_session_interruption = "yes";
+  session_timeout = 20;
+  interpolation = "soxr";
+  // control interfaces live on the user session bus (the system bus denies us)
+  dbus_service_bus = "session";
+  mpris_service_bus = "session";
+};
+
+pa = {
+  application_name = "AirPlay";
+};
+
+metadata = {
+  enabled = "yes";
+  include_cover_art = "yes";
+  cover_art_cache_directory = "@RUN@/shairport-cache";
+  pipe_name = "@RUN@/shairport-sync-metadata";
+  pipe_timeout = 5000;
+};

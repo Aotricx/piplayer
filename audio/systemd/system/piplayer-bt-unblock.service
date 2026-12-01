@@ -1,0 +1,12 @@
+[Unit]
+Description=Unblock Bluetooth rfkill before bluetoothd
+After=systemd-rfkill.service
+Before=bluetooth.service
+# oneshot: Restart=always is invalid for Type=oneshot; failure is harmless.
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=-/usr/sbin/rfkill unblock bluetooth
+
+[Install]
+WantedBy=bluetooth.service

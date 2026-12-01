@@ -1,0 +1,9 @@
+# section|key|value  (applied to /etc/bluetooth/main.conf by install.sh)
+General|Class|0x240414
+General|DiscoverableTimeout|0
+General|PairableTimeout|0
+General|AlwaysPairable|true
+General|JustWorksRepairing|always
+General|FastConnectable|true
+Policy|AutoEnable|true
+Policy|ReconnectAttempts|7

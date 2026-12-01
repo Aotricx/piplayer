@@ -1,0 +1,13 @@
+[Unit]
+Description=PiPlayer Bluetooth speaker: discoverable + auto-pair agent
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/piplayer/piplayer.env
+ExecStart=/usr/bin/python3 -u /opt/piplayer/audio/bt_agent.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

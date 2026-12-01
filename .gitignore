@@ -1,0 +1,15 @@
+# your configuration (Wi-Fi password etc.) -- never commit
+config.env
+# build outputs and downloaded base images
+out/
+.cache/
+# keys / secrets, just in case
+*.pem
+*.key
+id_*
+# editor / OS
+.DS_Store
+*.swp
+# component build artifacts
+node_modules/
+orb/orb

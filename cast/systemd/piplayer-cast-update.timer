@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily yt-dlp upgrade for the PiPlayer cast receiver
+
+[Timer]
+# Shortly after the user manager starts (catches a stale baked-in yt-dlp on first boot,
+# or after a long power-off), then every 24h while running.
+OnStartupSec=4min
+OnUnitActiveSec=1d
+RandomizedDelaySec=15min
+
+[Install]
+WantedBy=timers.target

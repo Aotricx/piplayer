@@ -1,0 +1,16 @@
+#!/bin/bash
+# Render the shairport-sync config (name from PIPLAYER_NAME) and exec it.
+set -eu
+shopt -u patsub_replacement 2>/dev/null || true
+NAME="${PIPLAYER_NAME:-PiPlayer}"
+[ -n "$NAME" ] || NAME=PiPlayer
+RUN="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/piplayer"
+install -d -m 0755 "$RUN" "$RUN/shairport-cache"
+esc=${NAME//\\/\\\\}
+esc=${esc//\"/\\\"}
+tpl=$(cat /opt/piplayer/audio/shairport-sync.conf.in)
+tpl=${tpl//@NAME@/$esc}
+tpl=${tpl//@RUN@/$RUN}
+printf '%s\n' "$tpl" > "$RUN/shairport-sync.conf"
+rm -f "$RUN/shairport-sync-metadata"   # stale FIFO from a crash
+exec /usr/bin/shairport-sync --configfile="$RUN/shairport-sync.conf"

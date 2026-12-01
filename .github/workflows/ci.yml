@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      build_image:
+        description: "Also run the full image build + verify (slow, ~4 GB scratch)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# arm64 runners: the image is an arm64 rootfs, so installers and tests run natively
+# (free `ubuntu-24.04-arm` runners are available for public repositories).
+jobs:
+  shellcheck:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shellcheck
+        run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - name: shellcheck (everything except orb tests)
+        run: |
+          shellcheck -x -P SCRIPTDIR --severity=warning \
+            piplayer build/*.sh .github/scripts/*.sh \
+            audio/install.sh cast/install.sh cast/bin/*.sh orb/install.sh audio/bin/piplayer-*
+      - name: shellcheck (orb test scripts)
+        run: shellcheck -x --severity=warning orb/tests/*.sh docs/media/render.sh
+
+  components:
+    # Each component installer runs in a clean debian:trixie container, exactly as the
+    # image builder runs it in the chroot, followed by that component's headless tests.
+    name: component (${{ matrix.component }})
+    runs-on: ubuntu-24.04-arm
+    container: debian:trixie
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [audio, cast, orb]
+    steps:
+      - name: Bootstrap container
+        run: apt-get update && apt-get install -y --no-install-recommends ca-certificates git
+      - uses: actions/checkout@v4
+      - name: Base setup (user, groups, piplayer.env)
+        run: bash .github/scripts/prep-container.sh
+      - name: Run installer
+        run: cd ${{ matrix.component }} && bash install.sh
+      - name: audio tests (unit)
+        if: matrix.component == 'audio'
+        run: python3 -m unittest discover -v -s audio/tests -p 'test_*.py'
+        # audio/tests/mock_bluez.py is a container-only integration test needing a system
+        # D-Bus + the running daemons; it is not run in CI.
+      - name: cast checks
+        if: matrix.component == 'cast'
+        # cast/test/drive-player.mjs plays real YouTube streams (network-flaky, and breaks
+        # whenever YouTube changes), so it is NOT run in CI. Check syntax + module loading only.
+        run: |
+          cd /opt/piplayer/cast
+          for f in src/*.js; do node --check "$f"; done
+          node -e "import('yt-cast-receiver').then(m => { if (!m.Constants) process.exit(1); console.log('yt-cast-receiver loads'); })"
+          which mpv
+      - name: orb tests (ASan/UBSan fuzz + snapshots)
+        if: matrix.component == 'orb'
+        run: |
+          apt-get install -y --no-install-recommends imagemagick python3 libasan8 libubsan1
+          ln -s "$GITHUB_WORKSPACE/orb" /src
+          sh orb/tests/fuzz.sh
+          sh orb/tests/snap.sh
+
+  image:
+    # Full image build with a throwaway config + verify-image.sh. Needs ~15 GB of scratch,
+    # so it only runs on demand (Actions tab -> CI -> Run workflow -> build_image).
+    if: github.event_name == 'workflow_dispatch' && inputs.build_image
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /opt/hostedtoolcache /usr/share/dotnet 2>/dev/null || true
+          df -h /
+      - name: Dummy config (fake Wi-Fi, throwaway SSH key)
+        run: |
+          ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/ci_key"
+          cat > config.env <<CFG
+          WIFI_SSID=CI Test Net
+          WIFI_PSK=ci-test-passphrase
+          WIFI_COUNTRY=DE
+          TIMEZONE=Europe/Berlin
+          HOSTNAME=ci-test
+          DEVICE_NAME=CI Test
+          SSH_PUBKEY=$RUNNER_TEMP/ci_key.pub
+          PLAYER_PASSWORD=
+          CFG
+      - name: Build image
+        run: build/build.sh
+      - name: Verify image
+        run: build/verify-image.sh
+      - name: Remove image (never uploaded, 4 GB)
+        if: always()
+        run: rm -rf out/piplayer.img
