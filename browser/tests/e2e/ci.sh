@@ -4,6 +4,7 @@
 # the headless rig (setup-container.sh) and runs run.sh against the real units.
 #   browser/tests/e2e/ci.sh [screenshot-dir]          (default: a temp dir)
 #   ONLY="D E" browser/tests/e2e/ci.sh                run just those sections
+#   RIG_ONLY=1 browser/tests/e2e/ci.sh                build the rig, leave the container running for poking (docker exec)
 #   EXTRA_CA_FILE=ca.pem browser/tests/e2e/ci.sh      networks that inspect HTTPS
 # Needs an arm64 Docker host and network access (apt, the Raspberry Pi archive, music.youtube.com).
 set -euo pipefail
@@ -23,6 +24,9 @@ trap 'docker rm -f "$NAME" >/dev/null 2>&1 || true' EXIT
 docker run -d --name "$NAME" --platform linux/arm64 --privileged --cgroupns=host \
   --tmpfs /run --tmpfs /run/lock -v /sys/fs/cgroup:/sys/fs/cgroup:rw -v "$REPO:/repo:ro" \
   piplayer-e2e /sbin/init >/dev/null
+
+# systemd has to be up (tmp mounts, tmpfiles) before anything is copied or installed
+docker exec "$NAME" systemctl is-system-running --wait >/dev/null 2>&1 || true
 
 if [ -n "${EXTRA_CA_FILE:-}" ]; then
   docker cp "$EXTRA_CA_FILE" "$NAME:/usr/local/share/ca-certificates/extra.crt"
@@ -47,6 +51,8 @@ docker exec "$NAME" bash -c '
   bash /src/browser/tests/e2e/setup-container.sh
   systemctl start seatd
 ' || { echo "e2e rig setup FAILED"; exit 1; }
+
+if [ -n "${RIG_ONLY:-}" ]; then trap - EXIT; echo "rig container: $NAME"; exit 0; fi
 
 rc=0
 docker exec -e ONLY="${ONLY:-}" "$NAME" bash /src/browser/tests/e2e/run.sh || rc=$?

@@ -19,8 +19,29 @@ nproc_of()     { pgrep -c -x "$1" 2>/dev/null; }
 shot()  { wl grim "/tmp/$1.png" && cp "/tmp/$1.png" "$SHOTS/$1.png"; }
 # ONLY="D E" runs just those sections
 want() { [ -z "${ONLY:-}" ] || [[ " $ONLY " == *" $1 "* ]]; }
-WWW_PID=""
-trap '[ -n "$WWW_PID" ] && kill "$WWW_PID" 2>/dev/null' EXIT
+WWW_PID=""; WWW2_PID=""
+trap '[ -n "$WWW_PID" ] && kill "$WWW_PID" 2>/dev/null; [ -n "$WWW2_PID" ] && kill "$WWW2_PID" 2>/dev/null' EXIT
+# --- Orb button extension helpers (Chrome DevTools Protocol on :9222, see cdp.py)
+cdp() { python3 "$E2E/cdp.py" "$@"; }
+BTN='document.getElementById("piplayer-orb-button")'
+# the button's centre in screen pixels (maximised window at 0,0; everything above the page counts as offset)
+BTN_XY='(()=>{const r='"$BTN"'.shadowRoot.querySelector("button").getBoundingClientRect(); return Math.round(screenX+r.x+r.width/2)+" "+Math.round(screenY+outerHeight-innerHeight+r.y+r.height/2)})()'
+BTN_GEOM='(()=>{const r='"$BTN"'.shadowRoot.querySelector("button").getBoundingClientRect(); return [Math.round(r.left),Math.round(r.top),Math.round(r.right),Math.round(r.bottom),innerWidth,innerHeight].join(" ")})()'
+btn_present() { [ "$(cdp eval "$1" "!!$BTN && $BTN.shadowRoot.querySelector('button').textContent.trim() === 'Orb'")" = true ]; }
+# move the pointer to absolute screen coordinates and left-click (a real wlroots pointer, like a mouse)
+click_at() { wl wlrctl pointer move -6000 -6000; wl wlrctl pointer move "$1" "$2"; sleep 0.6; wl wlrctl pointer click left; }
+# the pinned toolbar icon: the orb-coloured pixels in the toolbar strip of a screenshot -> "x y"
+toolbar_icon_xy() { convert "$1" -crop 500x34+1180+46 +repage txt:- | python3 -c '
+import re, sys
+pts = []
+for l in sys.stdin:
+    m = re.match(r"(\d+),(\d+): \((\d+),(\d+),(\d+)", l)
+    if m:
+        x, y, r, g, b = map(int, m.groups())
+        if b > 140 and g < 85 and r > 60 and b - r > 30: pts.append((x, y))
+if len(pts) < 10: sys.exit(1)
+print(1180 + sum(p[0] for p in pts) // len(pts), 46 + sum(p[1] for p in pts) // len(pts))'; }
+overlay_env()  { tr "\0" "\n" < "/proc/$(pgrep -o -f "^/opt/piplayer/orb/piplayer-orb --overlay")/environ"; }
 has_cookie() { python3 - "$1" <<'PY'
 import sqlite3, shutil, sys, os
 db = '/home/player/.config/piplayer-chromium/Default/Cookies'
@@ -45,6 +66,12 @@ wait_for "orb unit stopped while browser runs (Conflicts=)" 10 inactive piplayer
 size
 wait_for "chromium window running" 30 pgrep -x chromium
 sleep 15; shot 01-browser-youtube-music
+wait_for "Orb button is on the real music.youtube.com page" 30 btn_present music.youtube.com
+read -r l t r b w h < <(cdp eval music.youtube.com "$BTN_GEOM" | tr -d '"')
+{
+  # YouTube Music: player bar = bottom 72 px, cast/avatar = top-right, sidebar = left
+  if [ "$((h - b))" -ge 72 ] && [ "$t" -gt "$((h / 2))" ] && [ "$((w - r))" -ge 12 ]; then pass "button sits above the player bar and clear of the top-right (rect $l,$t-$r,$b in ${w}x${h})"; else fail "button placement ($l,$t,$r,$b in ${w}x${h})"; fi; }
+shot 01b-youtube-music-orb-button
 key -k F9
 wait_for "F9 -> orb overlay appears (Wayland client)" 15 overlay_up
 sleep 3; shot 02-orb-overlay-over-browser
@@ -167,6 +194,65 @@ has_cookie pp_late && pass "cookie set seconds before leaving persisted (gracefu
 reset; start_browser
 wait_for "chromium relaunch finds the profile (no crash/restore bubble state)" 30 pgrep -x chromium
 sleep 8; shot 08-second-launch-same-profile
+reset
+fi
+
+if want F; then
+echo "=== F. Orb button extension (toolbar icon, page button, native host -> overlay)"
+mkdir -p /tmp/wwwf && cat > /tmp/wwwf/index.html <<'HTML'
+<!doctype html><meta charset=utf-8><title>Orb button test page</title>
+<body style="background:#123;color:#fff;font:32px sans-serif"><h1>Orb button test page</h1><p>bottom right: the Orb button</p></body>
+HTML
+( cd /tmp/wwwf && exec python3 -m http.server 8766 --bind 127.0.0.1 >/tmp/wwwf.log 2>&1 ) &
+WWW2_PID=$!; sleep 1
+"$E2E/browser-env.sh" 0 http://127.0.0.1:8766/
+reset; start_browser; size
+# like section D: a real Pi has its keyboard attached from the start; a headless seat has none until a
+# tool creates one, and the first key after that is lost. Pointer-only steps come first here.
+wl wtype -s 600000 -k Shift_L >/dev/null 2>&1 &
+wait_for "extension service worker is running (loaded by --load-extension, fixed ID)" 40 bash -c "curl -s localhost:9222/json | grep -q 'chrome-extension://kckafbaeffkpobofheokajphiaplkfof/background.js'"
+pgrep -a chromium | head -1 | grep -q -- '--load-extension=/opt/piplayer/browser/extension' && pass "chromium really runs with --load-extension (no policy route needed on this build)" || fail "--load-extension missing from the command line"
+wait_for "Orb button present on the test page (first tab, loaded at launch)" 30 btn_present 127.0.0.1:8766
+read -r l t r b w h < <(cdp eval 127.0.0.1:8766 "$BTN_GEOM" | tr -d '"')
+{
+  if [ "$((w - r))" -ge 12 ] && [ "$((h - b))" -ge 12 ] && [ "$t" -gt "$((h / 2))" ] && [ "$l" -gt "$((w / 2))" ]; then pass "button is in the bottom-right corner (rect $l,$t-$r,$b in ${w}x${h})"; else fail "button geometry ($l,$t,$r,$b in ${w}x${h})"; fi; }
+[ "$(cdp eval 127.0.0.1:8766 "$BTN.shadowRoot.querySelector('svg') !== null")" = true ] && pass "button has an icon" || fail "button icon"
+sleep 2; shot 09-orb-button-on-page
+cdp eval 127.0.0.1:8766 "(async()=>{await document.documentElement.requestFullscreen(); await new Promise(r=>setTimeout(r,500)); return getComputedStyle($BTN).display})()" | grep -q none && pass "button hidden while the page is fullscreen" || fail "button visible in fullscreen"
+cdp eval 127.0.0.1:8766 "(async()=>{await document.exitFullscreen(); await new Promise(r=>setTimeout(r,500)); return getComputedStyle($BTN).display})()" | grep -q none && fail "button stays hidden after fullscreen" || pass "button is back after leaving fullscreen"
+sleep 1
+# 1. the page button: a real pointer click
+overlay_down && pass "overlay is down before the click" || fail "overlay already up"
+read -r X Y < <(cdp eval 127.0.0.1:8766 "$BTN_XY" | tr -d '"'); echo "button at $X,$Y"
+click_at "$X" "$Y"
+wait_for "clicking the Orb button shows the orb overlay (extension -> native host -> piplayer-orb-overlay show)" 15 overlay_up
+sleep 3; shot 10-orb-after-button-click
+overlay_env | grep -q '^PIPLAYER_OVERLAY_GRACE=1.5$' && pass "overlay was started by the native host (grace period env present, not F9)" || fail "overlay not started via the host"
+[ "$(pgrep -x piplayer-orb | wc -l)" = 1 ] && pass "exactly one overlay orb" || fail "overlay count"
+# the extension's own call, from its service worker: with the overlay already up, "show" must keep it up
+[ "$(cdp sw "new Promise(res => chrome.runtime.sendNativeMessage('com.piplayer.orb', {cmd: 'show'}, r => res(JSON.stringify(r || chrome.runtime.lastError.message))))" | tr -d '\\')" = '"{"ok":true}"' ] \
+  && pass "native host replies {ok:true} to the extension's sendNativeMessage" || fail "native host reply"
+sleep 2
+overlay_up && [ "$(pgrep -x piplayer-orb | wc -l)" = 1 ] && pass "show while the overlay is up keeps it up (does not toggle it off)" || fail "show toggled the overlay"
+[ "$(cdp sw "new Promise(res => chrome.runtime.sendNativeMessage('com.piplayer.orb', {cmd: 'hide'}, r => res(r.ok)))")" = false ] && pass "host rejects commands other than show" || fail "host accepted a bogus command"
+sleep 1; key -k a
+wait_for "any key dismisses it again" 15 overlay_down
+sleep 2
+# 2. the toolbar icon (pinned by policy): real click on it
+shot 11-toolbar-pinned
+if read -r TX TY < <(toolbar_icon_xy /tmp/11-toolbar-pinned.png); then
+  pass "extension icon is pinned in the toolbar (at $TX,$TY)"
+  click_at "$TX" "$TY"
+  wait_for "clicking the toolbar icon shows the orb overlay" 15 overlay_up
+  sleep 2; key -k a; wait_for "dismissed again" 15 overlay_down
+else
+  fail "extension icon not found pinned in the toolbar"
+fi
+# 3. the button reaches a page that was already open before the extension was registered, and survives navigation
+cdp eval 127.0.0.1:8766 "location.href = 'http://127.0.0.1:8766/?second'" >/dev/null; sleep 3
+wait_for "button present again after navigating to another page" 15 btn_present 127.0.0.1:8766
+pkill -f "wtype -s 600000" 2>/dev/null
+kill "$WWW2_PID" 2>/dev/null; WWW2_PID=""
 reset
 fi
 

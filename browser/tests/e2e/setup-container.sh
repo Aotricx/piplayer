@@ -10,7 +10,7 @@ echo "player ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/010_player-nopasswd; chmod
 mkdir -p /var/lib/systemd/linger && touch /var/lib/systemd/linger/player
 mkdir -p /etc/piplayer && echo "PIPLAYER_NAME=PiPlayer" > /etc/piplayer/piplayer.env
 apt-get update >/dev/null
-apt-get install -y --no-install-recommends pipewire pipewire-pulse wireplumber pulseaudio-utils wtype grim wlr-randr procps psmisc imagemagick >/dev/null
+apt-get install -y --no-install-recommends pipewire pipewire-pulse wireplumber pulseaudio-utils wtype grim wlr-randr procps psmisc imagemagick python3-websockets >/dev/null
 systemctl reset-failed || true
 systemctl start user-runtime-dir@1000.service user@1000.service
 sleep 3

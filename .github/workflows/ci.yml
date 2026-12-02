@@ -76,13 +76,13 @@ jobs:
           python3 -m unittest discover -v -s connect/tests -p 'test_*.py'
           /opt/piplayer/connect/go-librespot --help >/dev/null
           which gmediarender
-      - name: browser tests (unit + D-Bus)
+      - name: browser tests (unit + D-Bus, native messaging host)
         if: matrix.component == 'browser'
         # The real-uinput tests are opt-in (PIPLAYER_TEST_UINPUT=1); the end-to-end run is the
         # browser-e2e job below.
         run: |
           cd browser/tests
-          dbus-run-session -- python3 -m unittest -v test_input test_mpris
+          dbus-run-session -- python3 -m unittest -v test_input test_mpris test_orb_host
       - name: orb tests (ASan/UBSan fuzz + snapshots)
         if: matrix.component == 'orb'
         run: |
@@ -94,9 +94,10 @@ jobs:
   browser-e2e:
     # Browser mode against the real units in a privileged systemd container (headless labwc +
     # Chromium): display hand-over, hotkeys, crash/hang fallbacks, screensaver, audio, now-playing
-    # and the profile surviving a restart. Takes about 5 minutes.
+    # and the profile surviving a restart, plus the Orb button extension (loaded, button on the page,
+    # a click and the toolbar icon reach the overlay through the native messaging host). About 7 minutes.
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: End-to-end
