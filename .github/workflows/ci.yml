@@ -70,8 +70,8 @@ jobs:
         run: |
           apt-get install -y --no-install-recommends imagemagick python3 libasan8 libubsan1
           ln -s "$GITHUB_WORKSPACE/orb" /src
-          sh orb/tests/fuzz.sh
-          sh orb/tests/snap.sh
+          bash orb/tests/fuzz.sh
+          bash orb/tests/snap.sh
 
   image:
     # Full image build with a throwaway config + verify-image.sh. Needs ~15 GB of scratch,
