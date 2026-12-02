@@ -1,0 +1,267 @@
+#!/usr/bin/python3
+"""Chromium MPRIS (org.mpris.MediaPlayer2.chromium*) -> $XDG_RUNTIME_DIR/piplayer/nowplaying-browser.json
+
+Chromium publishes the page's media session (YouTube Music sets title/artist/album/artwork) on
+the session bus. This turns it into the now-playing file the orb reads (see ARCHITECTURE.md).
+Artwork is fetched (https only, public hosts only, size/time limited) into art-browser.jpg.
+The parsing/derivation is pure (derive_doc) so it is unit-tested without D-Bus.
+"""
+import ipaddress
+import json
+import os
+import signal
+import socket
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+SOURCE = "browser"
+NAME_PREFIX = "org.mpris.MediaPlayer2.chromium"
+PLAYER_PATH = "/org/mpris/MediaPlayer2"
+PLAYER_IF = "org.mpris.MediaPlayer2.Player"
+PROPS_IF = "org.freedesktop.DBus.Properties"
+ART_MAX = 4 * 1024 * 1024
+
+
+def np_dir():
+    return os.environ.get("PIPLAYER_NP_DIR") or os.path.join(
+        os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid(), "piplayer")
+
+
+def atomic_write(path, data, mode=0o644):
+    d = os.path.dirname(path)
+    os.makedirs(d, mode=0o755, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=d)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def norm_status(s):
+    s = str(s or "").lower()
+    return s if s in ("playing", "paused") else "stopped"
+
+
+def _text(v):
+    try:
+        return str(v).strip()
+    except Exception:  # noqa: BLE001 - hostile page data must never crash the bridge
+        return ""
+
+
+def norm_meta(meta):
+    """MPRIS Metadata dict -> (title, artist, album, art_url). Tolerates junk."""
+    try:
+        get = meta.get
+    except AttributeError:
+        return "", "", "", ""
+    artist = get("xesam:artist", "")
+    if isinstance(artist, (list, tuple)):
+        artist = ", ".join(_text(a) for a in artist if _text(a))
+    return (_text(get("xesam:title", "")), _text(artist), _text(get("xesam:album", "")),
+            _text(get("mpris:artUrl", "")))
+
+
+def derive_doc(players, art_path, now):
+    """players: {name: {"status","meta","seq"}}. Returns a contract doc dict or None (no player)."""
+    best = None
+    for p in players.values():
+        st = norm_status(p.get("status"))
+        title, artist, album, art_url = norm_meta(p.get("meta"))
+        if st == "stopped" or not (title or artist):
+            continue
+        rank = (st == "playing", p.get("seq", 0))
+        if best is None or rank > best[0]:
+            best = (rank, st, title, artist, album, art_url)
+    if best is None:
+        return None
+    _, st, title, artist, album, art_url = best
+    return {"source": SOURCE, "state": st, "title": title, "artist": artist, "album": album,
+            "art": art_path(art_url) if art_url else "", "updated": float(now)}
+
+
+# ---- artwork ----------------------------------------------------------------------------------------
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+def public_https(url):
+    """True only for https://<public hostname>/... (no IP literals, no private/loopback targets)."""
+    try:
+        u = urllib.parse.urlparse(url)
+        if u.scheme != "https" or not u.hostname or u.username or u.password:
+            return False
+        try:
+            ipaddress.ip_address(u.hostname)
+            return False
+        except ValueError:
+            pass
+        infos = socket.getaddrinfo(u.hostname, u.port or 443, proto=socket.IPPROTO_TCP)
+        return bool(infos) and all(ipaddress.ip_address(i[4][0]).is_global for i in infos)
+    except (ValueError, OSError):
+        return False
+
+
+def image_ext(b):
+    if b[:3] == b"\xff\xd8\xff":
+        return "jpg"
+    if b[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    return None
+
+
+def fetch_art(url, dest_dir, timeout=6.0):
+    """Download to dest_dir/art-browser.jpg|png. Returns the path or ''."""
+    if not public_https(url):
+        return ""
+    try:
+        opener = urllib.request.build_opener(_NoRedirect)
+        req = urllib.request.Request(url, headers={"User-Agent": "PiPlayer"})
+        with opener.open(req, timeout=timeout) as r:
+            data = r.read(ART_MAX + 1)
+        if len(data) > ART_MAX or len(data) < 16:
+            return ""
+        ext = image_ext(data)
+        if not ext:
+            return ""
+        path = os.path.join(dest_dir, "art-browser." + ext)
+        atomic_write(path, data)
+        return path
+    except (OSError, ValueError, urllib.error.URLError):
+        return ""
+
+
+class ArtCache:
+    """art_url -> local path. file:// URLs are used in place; https ones are fetched in the
+    background and the bridge is told (on_ready) when the path is available."""
+
+    def __init__(self, on_ready):
+        self.on_ready, self.done, self.pending = on_ready, {}, set()
+        self.lock = threading.Lock()
+
+    def __call__(self, url):
+        if url.startswith("file://"):
+            p = urllib.parse.unquote(urllib.parse.urlparse(url).path)
+            return p if os.path.isfile(p) else ""
+        with self.lock:
+            if url in self.done:
+                return self.done[url]
+            if url not in self.pending and len(self.pending) < 2:
+                self.pending.add(url)
+                threading.Thread(target=self._work, args=(url,), daemon=True).start()
+        return ""
+
+    def _work(self, url):
+        path = fetch_art(url, np_dir())
+        with self.lock:
+            self.pending.discard(url)
+            self.done = {url: path}          # only the current track's art is worth remembering
+        self.on_ready()
+
+
+# ---- D-Bus glue ---------------------------------------------------------------------------------------
+class Bridge:
+    def __init__(self, bus, glib):
+        self.bus, self.glib = bus, glib
+        self.players, self.owners, self.seq = {}, {}, 0
+        self.art = ArtCache(lambda: glib.idle_add(self.publish))
+        self.last = None
+
+    def refresh(self, name):
+        import dbus
+        try:
+            obj = self.bus.get_object(name, PLAYER_PATH, introspect=False)
+            props = dbus.Interface(obj, PROPS_IF).GetAll(PLAYER_IF, timeout=3)   # a hung browser must not hang us
+            self.owners[self.bus.get_name_owner(name)] = name
+        except dbus.DBusException:
+            self.players.pop(name, None)
+            return
+        self.seq += 1
+        self.players[name] = {"status": str(props.get("PlaybackStatus", "")), "meta": dict(props.get("Metadata", {})),
+                              "seq": self.seq}
+
+    def on_name_owner(self, name, old, new):
+        if not name.startswith(NAME_PREFIX):
+            return
+        if new:
+            self.refresh(name)
+        else:
+            self.players.pop(name, None)
+        self.publish()
+
+    def on_props(self, iface, changed, _inv, sender=None):
+        if iface != PLAYER_IF:
+            return
+        name = self.owners.get(sender)
+        if not name:
+            return
+        self.refresh(name)
+        self.publish()
+
+    def publish(self):
+        doc = derive_doc(self.players, self.art, time.time())
+        path = os.path.join(np_dir(), "nowplaying-%s.json" % SOURCE)
+        key = None if doc is None else {k: v for k, v in doc.items() if k != "updated"}
+        if key == self.last and (doc is not None or not os.path.exists(path)):
+            return False
+        self.last = key
+        if doc is None:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        else:
+            atomic_write(path, (json.dumps(doc, ensure_ascii=False) + "\n").encode("utf-8"))
+        return False
+
+    def start(self):
+        for n in self.bus.list_names():
+            if str(n).startswith(NAME_PREFIX):
+                self.refresh(str(n))
+        self.bus.add_signal_receiver(self.on_name_owner, "NameOwnerChanged", "org.freedesktop.DBus",
+                                     "org.freedesktop.DBus", "/org/freedesktop/DBus")
+        self.bus.add_signal_receiver(self.on_props, "PropertiesChanged", PROPS_IF, path=PLAYER_PATH,
+                                     sender_keyword="sender")
+        self.publish()
+
+
+def main():
+    import dbus
+    from dbus.mainloop.glib import DBusGMainLoop
+    from gi.repository import GLib
+    DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus()
+    loop = GLib.MainLoop()
+    b = Bridge(bus, GLib)
+    b.start()
+
+    def stop(*_):
+        loop.quit()
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    print("mpris-bridge: watching for Chromium", flush=True)
+    try:
+        loop.run()
+    finally:
+        try:
+            os.unlink(os.path.join(np_dir(), "nowplaying-%s.json" % SOURCE))
+        except OSError:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

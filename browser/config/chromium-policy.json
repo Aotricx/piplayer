@@ -1,0 +1,27 @@
+{
+  "HomepageLocation": "https://music.youtube.com",
+  "HomepageIsNewTabPage": false,
+  "RestoreOnStartup": 4,
+  "RestoreOnStartupURLs": [
+    "https://music.youtube.com"
+  ],
+  "ShowHomeButton": true,
+  "BookmarkBarEnabled": false,
+  "PasswordManagerEnabled": false,
+  "AutofillAddressEnabled": false,
+  "AutofillCreditCardEnabled": false,
+  "TranslateEnabled": false,
+  "SpellcheckEnabled": false,
+  "BrowserSignin": 0,
+  "SyncDisabled": true,
+  "MetricsReportingEnabled": false,
+  "DefaultBrowserSettingEnabled": false,
+  "BackgroundModeEnabled": false,
+  "PromotionalTabsEnabled": false,
+  "MediaRecommendationsEnabled": false,
+  "UrlKeyedAnonymizedDataCollectionEnabled": false,
+  "PrivacySandboxPromptEnabled": false,
+  "DefaultNotificationsSetting": 2,
+  "DefaultCookiesSetting": 1,
+  "HardwareAccelerationModeEnabled": true
+}

@@ -1,0 +1,28 @@
+#!/bin/bash
+# ExecStop of piplayer-browser.service: quit Chromium the way a person does (close its window) BEFORE
+# systemd tears the cgroup down. A signal makes Chromium exit within ~200 ms without writing the
+# cookies it has not flushed yet (it flushes every 30 s), so a fresh Google sign-in would be lost.
+set -u
+BIN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+RUN=/run/piplayer-browser
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+touch "$RUN/stopping" 2>/dev/null     # tells the supervisor not to relaunch it
+running() { pgrep -u "$(id -u)" -x chromium >/dev/null; }
+gone()    { local i; for ((i = 0; i < $1; i++)); do running || return 0; sleep 0.25; done; return 1; }
+running || exit 0
+
+WAYLAND_DISPLAY="$(cat "$RUN/wayland-display" 2>/dev/null)"
+if [ -n "$WAYLAND_DISPLAY" ]; then
+  export WAYLAND_DISPLAY
+  "$BIN/piplayer-orb-overlay" hide                      # the browser must have the keyboard
+  timeout 2 wlrctl toplevel close app_id:chromium
+  gone 8 && exit 0
+  # Still there: the page is asking "Leave site?" (YouTube Music can while it plays). Leave is the
+  # dialog's default button.
+  timeout 2 wtype -k Return
+  gone 16 && exit 0
+fi
+# No compositor answer (hung or already gone): ask the process.
+pkill -TERM -o -u "$(id -u)" -x chromium
+gone 8
+exit 0

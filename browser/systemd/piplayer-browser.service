@@ -1,0 +1,57 @@
+[Unit]
+Description=PiPlayer browser mode (labwc + Chromium, orb as an overlay)
+# Browser mode and the direct orb take turns owning the display (DRM master). Starting either one
+# stops the other; piplayer-orb.service waits for this unit to be fully gone before it starts.
+Conflicts=piplayer-orb.service getty@tty1.service
+After=user@1000.service systemd-user-sessions.service seatd.service piplayer-orb.service
+Wants=user@1000.service seatd.service
+# However this session ends (hotkey, browser closed, crash, hang caught by the watchdog, a failed
+# start) the direct orb comes back: the screen is never left black.
+OnSuccess=piplayer-orb.service
+OnFailure=piplayer-orb.service
+StartLimitIntervalSec=60
+StartLimitBurst=10
+
+[Service]
+# Type=notify: the session script reports READY only once the compositor answers, so a labwc that
+# starts but never comes up fails the start (TimeoutStartSec) instead of leaving a black screen.
+Type=notify
+NotifyAccess=all
+User=player
+Group=player
+SupplementaryGroups=video render input audio
+EnvironmentFile=-/etc/piplayer/piplayer.env
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=XDG_SESSION_TYPE=wayland
+# GPU + input devices come from seatd (group video), not logind: no PAM session means everything the
+# session starts stays in this unit's cgroup, so Type=notify, the watchdog and KillMode all see it.
+Environment=LIBSEAT_BACKEND=seatd
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
+# Same VT handling as the direct orb: the unit owns tty1 (seatd binds the seat to the active VT, VT 1).
+TTYPath=/dev/tty1
+StandardInput=tty-force
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+StandardOutput=journal
+StandardError=journal
+# Exists exactly while this unit is active: piplayer-input uses it to know which mode we are in.
+RuntimeDirectory=piplayer-browser
+ExecStartPre=+-/bin/sh -c 'echo 0 > /sys/class/graphics/fbcon/cursor_blink'
+ExecStart=/opt/piplayer/browser/bin/piplayer-browser-session
+# Stop = close Chromium's window and let it write its profile (the sign-in); then the cgroup is killed.
+ExecStop=/opt/piplayer/browser/bin/piplayer-browser-stop
+Restart=no
+TimeoutStartSec=45
+TimeoutStopSec=15
+KillMode=control-group
+# The session script pings systemd only while the compositor answers; a frozen compositor is killed
+# after this long and the unit fails over to the direct orb.
+WatchdogSec=60
+WatchdogSignal=SIGKILL
+Nice=-3
+# A browser can balloon: it gets killed (and we fall back to the orb) before the whole Pi swaps itself to death.
+MemoryHigh=85%
+MemoryMax=92%
+# The kernel killing one greedy tab must not end the whole session (a dead browser is relaunched or we fall back).
+OOMPolicy=continue

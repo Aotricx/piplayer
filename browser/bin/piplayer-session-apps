@@ -1,0 +1,105 @@
+#!/bin/bash
+# Runs inside labwc (labwc -S). Supervises everything that makes up browser mode:
+#   - tells systemd we are ready once the compositor answers, then keeps pinging its watchdog only
+#     while it still does (a hung compositor => systemd kills the unit => direct orb returns)
+#   - swayidle: after PIPLAYER_BROWSER_IDLE_MIN minutes without input, show the orb over the browser
+#   - the MPRIS bridge (Chromium now-playing -> nowplaying-browser.json for the orb)
+#   - Chromium itself. Closing it, or giving up after repeated crashes, ends the session.
+set -u
+BIN=/opt/piplayer/browser/bin
+URL="${PIPLAYER_BROWSER_URL:-https://music.youtube.com}"
+IDLE_MIN="${PIPLAYER_BROWSER_IDLE_MIN:-5}"
+PROFILE="${HOME:-/home/player}/.config/piplayer-chromium"
+CACHE="$XDG_RUNTIME_DIR/piplayer-chromium-cache"
+log() { echo "browser-session: $*"; }
+
+# ---- 1. wait for the compositor, report READY ------------------------------------------------------
+ok=0
+for _ in $(seq 1 100); do
+  if timeout 3 wayland-info >/dev/null 2>&1; then ok=1; break; fi
+  sleep 0.3
+done
+if [ "$ok" != 1 ]; then log "compositor never answered"; exit 1; fi
+echo "$WAYLAND_DISPLAY" > /run/piplayer-browser/wayland-display 2>/dev/null   # for piplayer-browser-stop
+systemd-notify --ready --status="browser mode" 2>/dev/null || true
+log "compositor up on $WAYLAND_DISPLAY"
+
+PIDS=()
+cleanup() {
+  trap - EXIT TERM INT HUP
+  "$BIN/piplayer-orb-overlay" hide 2>/dev/null
+  for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; done
+  pkill -TERM -P $$ 2>/dev/null
+  wait 2>/dev/null
+}
+trap cleanup EXIT
+trap 'exit 0' TERM INT HUP
+
+# ---- 2. watchdog: ping systemd only while the compositor still answers ----------------------------
+(
+  bad=0
+  while sleep 10; do
+    if timeout 6 wayland-info >/dev/null 2>&1; then bad=0; systemd-notify WATCHDOG=1 2>/dev/null
+    else bad=$((bad + 1)); echo "browser-session: compositor probe failed ($bad)"; fi
+  done
+) &
+PIDS+=($!)
+
+# ---- 3. screensaver: orb over the browser after idle -----------------------------------------------
+IDLE_SEC="$(awk -v m="$IDLE_MIN" 'BEGIN{ if (m+0 > 0) printf "%d", m*60; else print 0 }')"
+if [ "$IDLE_SEC" -gt 0 ] && command -v swayidle >/dev/null; then
+  swayidle -w timeout "$IDLE_SEC" "$BIN/piplayer-orb-overlay show" &
+  PIDS+=($!)
+fi
+
+# ---- 4. now-playing bridge --------------------------------------------------------------------------
+(
+  while :; do
+    /usr/bin/python3 -u "$BIN/piplayer-mpris-bridge"
+    sleep 3
+  done
+) &
+PIDS+=($!)
+
+# ---- 5. Chromium -------------------------------------------------------------------------------------
+mkdir -p "$PROFILE" "$CACHE"
+rm -f "$PROFILE"/SingletonLock "$PROFILE"/SingletonSocket "$PROFILE"/SingletonCookie
+# Power is often pulled on an appliance: never greet the user with "Chromium didn't shut down correctly".
+for f in "$PROFILE/Default/Preferences" "$PROFILE/Local State"; do
+  [ -f "$f" ] && sed -i -e 's/"exited_cleanly":false/"exited_cleanly":true/' -e 's/"exit_type":"Crashed"/"exit_type":"Normal"/' "$f"
+done
+
+FLAGS=(
+  --user-data-dir="$PROFILE"
+  --ozone-platform=wayland          # native Wayland client: GPU buffers go straight to labwc
+  --password-store=basic            # no keyring prompt; cookies (the Google sign-in) persist in the profile
+  --start-maximized
+  --no-first-run --no-default-browser-check --noerrdialogs
+  --disable-session-crashed-bubble --hide-crash-restore-bubble --disable-infobars
+  "--disable-features=Translate,MediaRouter,GlobalMediaControls"
+  --disk-cache-dir="$CACHE" --disk-cache-size=104857600
+)
+# Small Pis (2 GB): let Chromium trade a little speed for a lot of memory.
+mem_kb="$(awk '/^MemTotal:/{print $2}' /proc/meminfo)"
+if [ "${mem_kb:-0}" -gt 0 ] && [ "$mem_kb" -lt 3000000 ]; then FLAGS+=(--enable-low-end-device-mode); fi
+# shellcheck disable=SC2206
+EXTRA=(${PIPLAYER_BROWSER_FLAGS:-})
+case "${PIPLAYER_BROWSER_MODE:-window}" in
+  fullscreen) FLAGS+=(--start-fullscreen) ;;
+  kiosk)      FLAGS+=(--kiosk) ;;
+esac
+
+crashes=0
+while :; do
+  started=$SECONDS
+  /usr/bin/chromium "${FLAGS[@]}" "${EXTRA[@]}" "$URL"
+  rc=$?
+  log "chromium exited rc=$rc"
+  [ "$rc" -eq 0 ] && break                         # closed on purpose -> leave browser mode
+  [ -e /run/piplayer-browser/stopping ] && break   # the unit is being stopped: do not relaunch
+  if [ $((SECONDS - started)) -gt 120 ]; then crashes=0; fi
+  crashes=$((crashes + 1))
+  if [ "$crashes" -ge 3 ]; then log "chromium keeps crashing; giving up"; exit 1; fi
+  sleep 2
+done
+exit 0

@@ -1,0 +1,25 @@
+#!/bin/bash
+# ExecStart of piplayer-browser.service: set up a labwc (Wayland) session and run the compositor.
+# labwc starts piplayer-session-apps (-S) once it is up; when that exits, labwc exits and so does
+# the unit, which hands the screen back to the direct orb (OnSuccess/OnFailure).
+set -u
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export XDG_CURRENT_DESKTOP=labwc XDG_SESSION_DESKTOP=labwc
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
+mkdir -p "$XDG_RUNTIME_DIR/piplayer" 2>/dev/null
+
+# Keyboard layout: Raspberry Pi OS keeps it in /etc/default/keyboard (libxkbcommon does not read it).
+if [ -r /etc/default/keyboard ]; then
+  # shellcheck disable=SC1091
+  . /etc/default/keyboard
+  [ -n "${XKBMODEL:-}" ]   && export XKB_DEFAULT_MODEL="$XKBMODEL"
+  [ -n "${XKBLAYOUT:-}" ]  && export XKB_DEFAULT_LAYOUT="$XKBLAYOUT"
+  [ -n "${XKBVARIANT:-}" ] && export XKB_DEFAULT_VARIANT="$XKBVARIANT"
+  [ -n "${XKBOPTIONS:-}" ] && export XKB_DEFAULT_OPTIONS="$XKBOPTIONS"
+fi
+
+# wlroots/Mesa defaults for the Pi 5 are fine; PIPLAYER_BROWSER_ENV ("A=1 B=2") lets a test or a
+# tuning session override them without editing files.
+for kv in ${PIPLAYER_BROWSER_ENV:-}; do export "${kv?}"; done
+
+exec /usr/bin/labwc -C /opt/piplayer/browser/labwc -S /opt/piplayer/browser/bin/piplayer-session-apps

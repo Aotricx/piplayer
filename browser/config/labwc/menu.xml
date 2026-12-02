@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- No desktop menu: right-click on the (never visible) root window does nothing. -->
+<openbox_menu>
+  <menu id="root-menu" />
+</openbox_menu>

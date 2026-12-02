@@ -1,0 +1,19 @@
+[Unit]
+Description=PiPlayer input listener (keyboard/mouse: orb -> browser mode, emergency exit back)
+After=local-fs.target systemd-udevd.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=player
+Group=player
+SupplementaryGroups=input
+EnvironmentFile=-/etc/piplayer/piplayer.env
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+ExecStart=/usr/bin/python3 -u /opt/piplayer/browser/bin/piplayer-input
+Restart=always
+RestartSec=2
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

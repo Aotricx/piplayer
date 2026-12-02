@@ -1,0 +1,41 @@
+<?xml version="1.0"?>
+<!-- PiPlayer browser-mode compositor config (labwc). Deliberately tiny: Chromium fills the screen. -->
+<labwc_config>
+  <core>
+    <gap>0</gap>
+  </core>
+  <focus>
+    <followMouse>no</followMouse>
+    <raiseOnFocus>yes</raiseOnFocus>
+  </focus>
+  <desktops number="1" />
+  <keyboard>
+    <!-- F9: show / hide the orb over the browser (music keeps playing). -->
+    <keybind key="F9">
+      <action name="Execute" command="/opt/piplayer/browser/bin/piplayer-orb-overlay toggle" />
+    </keybind>
+    <!-- Ctrl+F9, or Ctrl+Alt+Backspace: leave browser mode (back to the plain orb). -->
+    <keybind key="C-F9">
+      <action name="Execute" command="/opt/piplayer/browser/bin/piplayer-mode orb" />
+    </keybind>
+    <keybind key="C-A-BackSpace">
+      <action name="Execute" command="/opt/piplayer/browser/bin/piplayer-mode orb" />
+    </keybind>
+    <keybind key="A-F4"><action name="Close" /></keybind>
+    <keybind key="A-Tab"><action name="NextWindow" /></keybind>
+  </keyboard>
+  <mouse>
+    <default />
+  </mouse>
+  <windowRules>
+    <!-- Chromium: maximised, its own tab-strip frame; no compositor titlebar. -->
+    <windowRule identifier="chromium">
+      <serverDecoration>no</serverDecoration>
+      <action name="Maximize" />
+    </windowRule>
+    <windowRule identifier="piplayer-orb">
+      <serverDecoration>no</serverDecoration>
+      <skipTaskbar>yes</skipTaskbar>
+    </windowRule>
+  </windowRules>
+</labwc_config>

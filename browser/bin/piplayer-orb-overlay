@@ -1,0 +1,26 @@
+#!/bin/bash
+# piplayer-orb-overlay show|hide|toggle   (run inside the labwc session)
+# The orb runs as a fullscreen Wayland client above Chromium; any key/click/mouse move closes it.
+# Chromium keeps running underneath, so the music never stops.
+set -u
+ORB=/opt/piplayer/orb/piplayer-orb
+PAT='^/opt/piplayer/orb/piplayer-orb --overlay'   # anchored: never matches a shell that merely mentions it
+LOCK="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/piplayer/overlay.lock"
+mkdir -p "$(dirname "$LOCK")" 2>/dev/null
+exec 9>"$LOCK"
+flock -w 5 9 || exit 1
+running() { pgrep -u "$(id -u)" -f -- "$PAT" >/dev/null; }
+do_show() { running || setsid -f env SDL_VIDEODRIVER=wayland "$ORB" --overlay 9>&-; }
+do_hide() {
+  running || return 0
+  pkill -TERM -u "$(id -u)" -f -- "$PAT"
+  for _ in 1 2 3 4 5 6 7 8 9 10; do running || return 0; sleep 0.2; done
+  pkill -KILL -u "$(id -u)" -f -- "$PAT"   # a compositor that stopped sending frame callbacks can wedge the orb in eglSwapBuffers
+}
+case "${1:-toggle}" in
+  show)   do_show ;;
+  hide)   do_hide ;;
+  toggle) if running; then do_hide; else do_show; fi ;;
+  *) echo "usage: $0 show|hide|toggle" >&2; exit 2 ;;
+esac
+exit 0

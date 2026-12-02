@@ -1,0 +1,265 @@
+#!/usr/bin/python3
+"""PiPlayer input listener (system unit, user player, group input).
+
+There is no compositor while the direct (KMSDRM) orb owns the screen, so this watches the raw
+keyboards/mice in /dev/input:
+
+  * orb mode      any key press or mouse click  -> start browser mode
+  * browser mode  Ctrl+Alt+Backspace            -> back to the direct orb (emergency exit; labwc
+                                                    normally handles Ctrl+F9 itself)
+  * always        publishes $XDG_RUNTIME_DIR/piplayer/input.json {"keyboard":..,"pointer":..} so the
+                  orb only advertises "Press any key for the browser" when a keyboard is attached.
+
+Mode = does /run/piplayer-browser exist (RuntimeDirectory= of piplayer-browser.service)?
+Only devices that look like a real keyboard (letter keys) or mouse (REL_X/Y + buttons) count, so a
+power button, an HDMI-CEC remote or a media-key pad can never switch modes.
+"""
+import errno
+import json
+import os
+import selectors
+import signal
+import subprocess
+import sys
+import time
+
+MODE_DIR = os.environ.get("PIPLAYER_INPUT_MODE_DIR", "/run/piplayer-browser")
+MODE_CMD = os.environ.get("PIPLAYER_INPUT_CMD", "/opt/piplayer/browser/bin/piplayer-mode")
+DEV_DIR = os.environ.get("PIPLAYER_INPUT_DEV_DIR", "/dev/input")
+HOLDOFF = float(os.environ.get("PIPLAYER_INPUT_HOLDOFF", "1.5"))   # ignore input right after a mode change
+MIN_GAP = float(os.environ.get("PIPLAYER_INPUT_MIN_GAP", "3.0"))   # at most one switch per this many seconds
+RESCAN = 2.0
+TICK = 0.5
+
+# linux/input-event-codes.h (kept numeric so the decision logic is testable without python-evdev)
+EV_SYN, EV_KEY, EV_REL, EV_ABS, EV_MSC = 0, 1, 2, 3, 4
+REL_X, REL_Y = 0, 1
+KEY_BACKSPACE, KEY_ENTER, KEY_LEFTCTRL, KEY_RIGHTCTRL, KEY_LEFTALT, KEY_RIGHTALT = 14, 28, 29, 97, 56, 100
+KEY_A, KEY_Z, KEY_SPACE = 30, 44, 57
+BTN_LEFT, BTN_RIGHT, BTN_MIDDLE = 0x110, 0x111, 0x112
+CTRL = (KEY_LEFTCTRL, KEY_RIGHTCTRL)
+ALT = (KEY_LEFTALT, KEY_RIGHTALT)
+
+
+def classify(caps):
+    """caps: {ev_type: [codes]} as evdev's capabilities(). Returns (is_keyboard, is_pointer)."""
+    keys = set(caps.get(EV_KEY, []))
+    kb = {KEY_A, KEY_Z, KEY_ENTER, KEY_SPACE} <= keys
+    rel = set(caps.get(EV_REL, []))
+    ptr = {REL_X, REL_Y} <= rel and BTN_LEFT in keys
+    return kb, ptr
+
+
+def current_mode():
+    return "browser" if os.path.isdir(MODE_DIR) else "orb"
+
+
+class Decider:
+    """Pure decision logic: feed it key/click events, it returns "browser", "orb" or None."""
+
+    def __init__(self, mode_fn=current_mode, clock=time.monotonic, holdoff=HOLDOFF, min_gap=MIN_GAP):
+        self.mode_fn, self.clock = mode_fn, clock
+        self.holdoff, self.min_gap = holdoff, min_gap
+        self.mode = mode_fn()
+        self.quiet_until = clock() + holdoff     # also ignore the very first moments after we start
+        self.last_action = -1e9
+        self.down = set()
+
+    def _act(self, want, now):
+        if now - self.last_action < self.min_gap:
+            return None
+        self.last_action = now
+        return want
+
+    def poll(self):
+        """Notice a mode change when it happens (not at the next key press), so the quiet period
+        after leaving browser mode starts at the switch and never swallows a later key."""
+        self._refresh(self.clock())
+
+    def forget_held_keys(self):
+        self.down.clear()
+
+    def _refresh(self, now):
+        m = self.mode_fn()
+        if m != self.mode:
+            self.mode = m
+            self.quiet_until = now + self.holdoff   # keys still held from the hotkey must not bounce us back
+        return m
+
+    def key(self, code, value):
+        now = self.clock()
+        if value:
+            self.down.add(code)
+        else:
+            self.down.discard(code)
+        mode = self._refresh(now)
+        if value != 1 or now < self.quiet_until:
+            return None
+        if mode == "orb":
+            return self._act("browser", now)
+        if code == KEY_BACKSPACE and self.down & set(CTRL) and self.down & set(ALT):
+            return self._act("orb", now)
+        return None
+
+    def click(self, code, value):
+        now = self.clock()
+        mode = self._refresh(now)
+        if value != 1 or code not in (BTN_LEFT, BTN_RIGHT, BTN_MIDDLE) or now < self.quiet_until:
+            return None
+        return self._act("browser", now) if mode == "orb" else None
+
+
+def np_dir():
+    return os.environ.get("PIPLAYER_NP_DIR") or os.path.join(
+        os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid(), "piplayer")
+
+
+def publish(keyboard, pointer):
+    d = np_dir()
+    try:
+        os.makedirs(d, mode=0o755, exist_ok=True)
+        tmp = os.path.join(d, ".tmp-input.json")
+        with open(tmp, "w") as f:
+            json.dump({"keyboard": bool(keyboard), "pointer": bool(pointer), "updated": time.time()}, f)
+            f.write("\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, os.path.join(d, "input.json"))
+    except OSError as e:
+        print("input: cannot publish input.json: %s" % e, flush=True)
+
+
+class Listener:
+    def __init__(self, decider=None, spawn=None):
+        self.dec = decider or Decider()
+        self.spawn = spawn or self._spawn
+        self.sel = selectors.DefaultSelector()
+        self.devs = {}        # path -> (InputDevice, is_kb, is_ptr)
+        self.skip = set()     # paths that are neither keyboard nor mouse
+        self.published = None
+        self.stop = False
+
+    @staticmethod
+    def _spawn(which):
+        print("input: switching to %s mode" % which, flush=True)
+        try:
+            subprocess.Popen([MODE_CMD, which], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, close_fds=True)
+        except OSError as e:
+            print("input: cannot run %s: %s" % (MODE_CMD, e), flush=True)
+
+    def rescan(self):
+        from evdev import InputDevice
+        try:
+            names = sorted(n for n in os.listdir(DEV_DIR) if n.startswith("event"))
+        except OSError:
+            names = []
+        present = {os.path.join(DEV_DIR, n) for n in names}
+        self.skip &= present
+        for path in list(self.devs):
+            if path not in present:
+                self.drop(path)
+        for path in sorted(present):
+            if path in self.devs or path in self.skip:
+                continue
+            try:
+                dev = InputDevice(path)
+                kb, ptr = classify(dev.capabilities())
+            except OSError:
+                continue          # not ready / no permission yet: retry next scan
+            if not (kb or ptr):
+                self.skip.add(path)
+                try:
+                    dev.close()
+                except OSError:
+                    pass
+                continue
+            os.set_blocking(dev.fd, False)
+            self.sel.register(dev.fd, selectors.EVENT_READ, path)
+            self.devs[path] = (dev, kb, ptr)
+            print("input: %s %s (%s)" % ("keyboard" if kb else "mouse", dev.name, path), flush=True)
+        self.publish_state()
+
+    def drop(self, path):
+        dev = self.devs.pop(path, None)
+        if not dev:
+            return
+        try:
+            self.sel.unregister(dev[0].fd)
+        except (KeyError, ValueError, OSError):
+            pass
+        try:
+            dev[0].close()
+        except OSError:
+            pass
+        self.dec.forget_held_keys()            # its release events will never arrive
+        print("input: gone %s" % path, flush=True)
+
+    def publish_state(self):
+        state = (any(k for _, k, _ in self.devs.values()), any(p for _, _, p in self.devs.values()))
+        if state != self.published:
+            self.published = state
+            publish(*state)
+
+    def handle(self, path):
+        dev, kb, ptr = self.devs[path]
+        try:
+            events = list(dev.read())
+        except BlockingIOError:
+            return
+        except OSError as e:
+            if e.errno in (errno.ENODEV, errno.EBADF, errno.EIO):
+                self.drop(path)
+            return
+        for ev in events:
+            if ev.type != EV_KEY:
+                continue
+            if kb:
+                act = self.dec.key(ev.code, ev.value)
+            else:
+                act = None
+            if act is None and ptr:
+                act = self.dec.click(ev.code, ev.value)
+            if act:
+                self.spawn(act)
+
+    def step(self, timeout):
+        """One loop iteration: check the mode, wait up to `timeout` for input and handle it."""
+        self.dec.poll()
+        try:
+            ready = self.sel.select(timeout=timeout)
+        except InterruptedError:
+            return
+        self.dec.poll()
+        for key, _ in ready:
+            if key.data in self.devs:
+                self.handle(key.data)
+
+    def run(self):
+        signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, lambda *_: setattr(self, "stop", True))
+        signal.signal(signal.SIGINT, lambda *_: setattr(self, "stop", True))
+        next_scan = 0.0
+        while not self.stop:
+            now = time.monotonic()
+            if now >= next_scan:
+                self.rescan()
+                next_scan = now + RESCAN
+            self.step(max(0.05, min(TICK, next_scan - time.monotonic())))
+        try:
+            os.unlink(os.path.join(np_dir(), "input.json"))
+        except OSError:
+            pass
+
+
+def main():
+    try:
+        import evdev  # noqa: F401
+    except ImportError:
+        print("input: python3-evdev missing", file=sys.stderr)
+        return 1
+    Listener().run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

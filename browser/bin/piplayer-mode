@@ -1,0 +1,10 @@
+#!/bin/bash
+# piplayer-mode browser|orb   switch between the direct orb and browser mode (hands the display over)
+set -u
+case "${1:-}" in
+  browser) unit=piplayer-browser.service ;;
+  orb)     unit=piplayer-orb.service ;;
+  *) echo "usage: $0 browser|orb" >&2; exit 2 ;;
+esac
+if [ "$(id -u)" = 0 ]; then exec /usr/bin/systemctl start --no-block "$unit"; fi
+exec sudo -n /usr/bin/systemctl start --no-block "$unit"
