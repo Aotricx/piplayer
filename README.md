@@ -7,6 +7,8 @@ Cast from YouTube Music, AirPlay or Bluetooth. No desktop, no browser, nothing t
 
 <img src="docs/media/orb.webp" alt="The PiPlayer orb: a swirling blue-violet nebula pulsing to music, with stars and shooting stars" width="960">
 
+<sub>▶ <a href="docs/media/orb.mp4">Watch in full quality (1920×1200 MP4)</a></sub>
+
 [![CI](../../actions/workflows/ci.yml/badge.svg)](../../actions/workflows/ci.yml)
 ![Raspberry Pi 5](https://img.shields.io/badge/Raspberry%20Pi-5-c51a4a?logo=raspberrypi&logoColor=white)
 ![Raspberry Pi OS Trixie](https://img.shields.io/badge/Pi%20OS-Lite%20Trixie%2064--bit-2f2f6f)

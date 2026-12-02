@@ -4,7 +4,7 @@
 #
 #   docs/media/render.sh            # stills + display.png + animation
 #   docs/media/render.sh stills     # PNG stills + display.png only
-#   docs/media/render.sh anim       # orb.webp / orb.gif / orb.mp4 only
+#   docs/media/render.sh anim       # orb.webp + orb.mp4 only
 #
 # Needs: docker (macOS: `colima start --arch aarch64 --vm-type vz`), and for the animation an
 # ffmpeg with libx264 + libwebp. The orb itself is built with -Wall -Wextra -Werror.
@@ -15,9 +15,9 @@ WHAT="${1:-all}"
 FPS=30             # render frame rate (deterministic: sim time advances exactly 1/FPS per frame)
 LOOP=8             # seconds in the final loop (4 bars @ 120 BPM, matches the scripted fake audio)
 XFADE=2            # extra seconds rendered and cross-faded into the loop start for a seamless loop
-RW=1200 RH=750     # animation render size; the README shows it at 960 px wide
+RW=1920 RH=1200    # animation render size (downscaled for the web encodes, so detail stays crisp)
 WORK="$(mktemp -d "$HERE/.work.XXXXXX")"   # inside the repo: colima only shares /Users into the VM
-trap 'rm -rf "$WORK"' EXIT
+[ -n "${KEEP_WORK:-}" ] || trap 'rm -rf "$WORK"' EXIT   # KEEP_WORK=1 keeps frames for re-encoding
 
 if ! docker info >/dev/null 2>&1 && [ -S "$HOME/.colima/default/docker.sock" ]; then
   export DOCKER_HOST="unix://$HOME/.colima/default/docker.sock"
@@ -100,11 +100,15 @@ ffmpeg -v error -y -framerate $FPS -i "$WORK/out/raw/frame_%05d.png" -filter_com
   [tail][head]blend=all_expr='A*(1-T/$XFADE)+B*(T/$XFADE)'[fade];
   [fade][mid]concat=n=2:v=1[o]" -map '[o]' -start_number 0 "$WORK/loop/%05d.png"
 
-SCALE="scale=960:-2:flags=lanczos"
-ffmpeg -v error -y -framerate $FPS -i "$WORK/loop/%05d.png" -vf "$SCALE" -c:v libwebp_anim \
-  -quality 72 -compression_level 6 -loop 0 -an "$HERE/orb.webp"
-ffmpeg -v error -y -framerate $FPS -i "$WORK/loop/%05d.png" -vf "fps=15,$SCALE,split[a][b];[a]palettegen=max_colors=128:stats_mode=full[p];[b][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle" \
-  -loop 0 "$HERE/orb.gif"
-ffmpeg -v error -y -framerate $FPS -i "$WORK/loop/%05d.png" -c:v libx264 -preset slow -crf 19 -pix_fmt yuv420p \
-  -movflags +faststart -an "$HERE/orb.mp4"
+encode() {  # encode "$WORK/loop" -> orb.webp (README hero) + orb.mp4 (full quality)
+  local L="$1"
+  # Animated WebP: 1200 px, 24 fps, high quality. GitHub renders it inline and it loops.
+  ffmpeg -v error -y -framerate $FPS -i "$L/%05d.png" -vf "fps=24,scale=1200:-2:flags=lanczos" \
+    -c:v libwebp_anim -quality ${WEBP_Q:-88} -compression_level 6 -preset picture -loop 0 -an "$HERE/orb.webp"
+  # MP4: 1920 px, 30 fps, visually lossless (the gas gradients band badly at low bitrates).
+  ffmpeg -v error -y -framerate $FPS -i "$L/%05d.png" -c:v libx264 -preset slower -crf 14 -tune grain \
+    -pix_fmt yuv420p -movflags +faststart -an "$HERE/orb.mp4"
+}
+encode "$WORK/loop"
+rm -f "$HERE/orb.gif"
 ls -l "$HERE"/*.png "$HERE"/orb.*
