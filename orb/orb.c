@@ -1618,6 +1618,10 @@ int main(int argc, char **argv) {
     float hint_a = 0;
     tex_t t_ret = {0, 0, 0};          /* overlay: "press any key to return" */
     double ov_input_px = 0;           /* overlay: accumulated pointer travel */
+    /* seconds before input closes the overlay (default 0.8). The "Orb" button sets more: the hand that
+       just clicked it is still moving away from the mouse button. */
+    double ov_grace = 0.8;
+    { const char *g = getenv("PIPLAYER_OVERLAY_GRACE"); if (g && atof(g) > 0 && atof(g) < 10) ov_grace = atof(g); }
     int first_w = W, first_h = H;
     double idle_since = t0;   /* idle-hint clock starts now: the panel fades in ~5 s after launch */
     float streak_timer = snap ? 0.4f : 1.5f;
@@ -1641,7 +1645,7 @@ int main(int argc, char **argv) {
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
             if (ev.type == SDL_QUIT) g_quit = 1;
-            if (O.overlay && !snap && now - t0 > 0.8) {   /* screensaver mode: any real input closes it */
+            if (O.overlay && !snap && now - t0 > ov_grace) {   /* screensaver mode: any real input closes it */
                 if (ev.type == SDL_KEYDOWN || ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_MOUSEWHEEL || ev.type == SDL_FINGERDOWN) g_quit = 1;
                 if (ev.type == SDL_MOUSEMOTION) { ov_input_px += abs(ev.motion.xrel) + abs(ev.motion.yrel); if (ov_input_px > 10) g_quit = 1; }
             }
@@ -1850,7 +1854,8 @@ int main(int argc, char **argv) {
                     glUniform1i(P_tex.u[3], 0);
                     glUniform2f(P_tex.u[1], (float)W, (float)H);
                     glUniform1f(P_tex.u[2], 0.f); glUniform1f(P_tex.u[5], 0.f);
-                    panel_quad(&t_ret, (W - t_ret.w) * 0.5f, H * 0.93f, a * 0.8f);
+                    /* top of the screen: the now-playing row sits at the bottom (y0 = 0.885 H) */
+                    panel_quad(&t_ret, (W - t_ret.w) * 0.5f, H * 0.045f, a * 0.8f);
                 }
             }
         }
