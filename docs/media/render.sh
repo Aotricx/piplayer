@@ -28,11 +28,13 @@ FROM debian:trixie
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     build-essential pkg-config libsdl2-dev libsdl2-ttf-dev libsdl2-image-dev libgles-dev libegl-dev \
     libgl1-mesa-dri libegl1 libgles2 libgbm1 fonts-inter fonts-dejavu-core fonts-droid-fallback \
-    imagemagick python3 && rm -rf /var/lib/apt/lists/*
+    imagemagick python3 iproute2 && rm -rf /var/lib/apt/lists/*
 DOCKERFILE
 
 mkdir -p "$WORK/out"
-docker run --rm -i -e WHAT="$WHAT" -e FPS=$FPS -e SECS=$((LOOP + XFADE)) -e RW=$RW -e RH=$RH \
+# --hostname + --network none (with a dummy address added inside): the idle screen prints the device's
+# host name and IP, so give it generic ones instead of a container id and a Docker bridge address.
+docker run --rm -i --hostname piplayer --network none --cap-add NET_ADMIN -e WHAT="$WHAT" -e FPS=$FPS -e SECS=$((LOOP + XFADE)) -e RW=$RW -e RH=$RH \
   -v "$REPO:/src" -v "$WORK/out:/out" piplayer-orb-media bash -s <<'INNER'
 set -euo pipefail
 cd /tmp || exit 1
@@ -58,8 +60,15 @@ PY
       -compose over -fill "'#ffe9c8'" -draw "'circle 320,360 320,235'" $ARGS \
       -attenuate 0.2 +noise Gaussian -quality 92 $M/src/np/art.jpg
   ./orb --snapshot /out/now-playing.png --frames 420 --fake-audio 0.65 --nowplaying-dir $M/src/np
-  ./orb --snapshot /out/loud.png        --frames 300 --fake-audio 1.0  --nowplaying-dir /tmp/empty
-  PIPLAYER_NAME=PiPlayer ./orb --snapshot /out/idle.png --frames 720 --no-audio --nowplaying-dir $M/src/np_idle
+  # 295 frames: just under the 5 s at which the idle panel starts to fade in
+  ./orb --snapshot /out/loud.png        --frames 295 --fake-audio 1.0  --nowplaying-dir /tmp/empty
+  # the idle "how to connect" panel with every option: sources.json stands in for the installed
+  # units, Spotify and UPnP come from their live up-<source>.json markers, input.json says a keyboard
+  # is plugged in (so the browser is offered)
+  ip link add eth0 type dummy 2>/dev/null || ip link add eth0 type veth peer name veth0
+  ip addr add 192.168.1.42/24 dev eth0
+  ip link set eth0 up
+  PIPLAYER_NAME=PiPlayer ./orb --snapshot /out/idle.png --frames 900 --no-audio --nowplaying-dir $M/src/np_idle
   for n in now-playing loud idle; do
     convert /out/$n.png -filter Lanczos -resize 1200x -strip -define png:compression-level=9 $M/$n.png
   done
