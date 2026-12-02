@@ -115,7 +115,8 @@ A real Chromium on the Pi's own screen, used with a USB keyboard and mouse and o
 | Do this | What happens |
 |---|---|
 | Press **any key** (or click) while the orb is showing | Browser mode starts (a few seconds). The idle screen offers it whenever a keyboard is plugged in. |
-| **F9** in the browser | The orb appears over the browser and the music keeps playing. Press **any key, click or move the mouse** to go back (**F9** again also works). |
+| Click the **Orb** button (a small pill at the bottom-right of the page) or the orb icon in the toolbar | Same as F9, with the mouse: the orb appears over the browser and the music keeps playing. |
+| **F9** in the browser | The orb appears over the browser and the music keeps playing. Press **any key, click or move the mouse** to go back (**F9** again also works). After an Orb click it ignores input for about a second and a half, so your hand can move away. |
 | Leave the Pi alone for 5 minutes in the browser | The orb appears on its own as a screensaver. Any input returns to the browser. |
 | **Ctrl+F9**, **Ctrl+Alt+Backspace**, or close the window (**Alt+F4** or the ✕) | Leave browser mode, back to the plain orb. |
 

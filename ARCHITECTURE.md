@@ -66,7 +66,7 @@ flowchart LR
 | [`cast/`](cast) | user unit `piplayer-cast` | YouTube and YouTube Music cast receiver built on [`yt-cast-receiver`](https://github.com/patrickkfkan/yt-cast-receiver), playing through an mpv JSON-IPC player. Streams are resolved with yt-dlp; the next track is pre-resolved, mpv is respawned if it dies, and a bad video is skipped. A daily timer updates yt-dlp. Pairing state persists, and the "Link with TV code" codes are published for the orb. |
 | [`audio/`](audio) | user + system units | PipeWire/WirePlumber with USB first and HDMI fallback, no suspend-on-idle and an 80% initial volume. AirPlay via shairport-sync, plus a BlueZ A2DP speaker with a Just-Works agent that only allows audio. It also runs the now-playing writers for AirPlay metadata and Bluetooth AVRCP, and turns off Wi-Fi power save. |
 | [`connect/`](connect) | user units `piplayer-spotify`, `-upnp`, `-spotify-meta`, `-upnp-meta`, `-exclusive` | Spotify Connect via [go-librespot](https://github.com/devgianlu/go-librespot) (pinned release, sha256-checked) and a UPnP/DLNA audio renderer ([gmediarender](https://github.com/hzeller/gmrender-resurrect)), each with a now-playing writer. `piplayer-exclusive` pauses the other sources when one starts. Credentials and the UPnP UUID persist under `~/.local/state/piplayer/`. |
-| [`browser/`](browser) | system units `piplayer-browser` (on demand) and `piplayer-input` (`User=player`) | [Browser mode](#browser-mode): labwc + Chromium with the orb as an overlay, the evdev key listener that starts it, an MPRIS → now-playing bridge, a Chromium managed policy and `seatd`. |
+| [`browser/`](browser) | system units `piplayer-browser` (on demand) and `piplayer-input` (`User=player`) | [Browser mode](#browser-mode): labwc + Chromium with the orb as an overlay, the evdev key listener that starts it, an MPRIS → now-playing bridge, a Chromium managed policy, the Orb button extension with its native messaging host, and `seatd`. |
 | [`build/`](build) | your computer (Docker) | Downloads and verifies Raspberry Pi OS Lite, then grows and bakes it in an **arm64 chroot**. It does the base setup (user, SSH key, Wi-Fi, hostname, watchdog, volatile journal, no first-boot wizard) and then runs each component's `install.sh`. The result is a ready-to-flash image: first boot needs no network installs. |
 
 ## Runtime contract
@@ -141,6 +141,16 @@ with the orb as a second Wayland client (`piplayer-orb --overlay`) started and s
   In browser mode it only reacts to Ctrl+Alt+Backspace, in case the compositor is unresponsive.
   Inside the session labwc handles F9, Ctrl+F9, Ctrl+Alt+Backspace and Alt+F4, and `swayidle` shows
   the overlay after `PIPLAYER_BROWSER_IDLE_MIN` minutes.
+- **Orb button.** A small Manifest V3 extension (`browser/extension/`, fixed ID
+  `kckafbaeffkpobofheokajphiaplkfof` from the manifest `key`) is loaded with
+  `--load-extension=/opt/piplayer/browser/extension`, which Debian's unbranded Chromium still honours,
+  and pinned to the toolbar by the managed policy. It adds a floating **Orb** button (bottom-right,
+  above YouTube Music's player bar, hidden in fullscreen) and a toolbar action; both send
+  `{"cmd":"show"}` to the native messaging host `com.piplayer.orb`
+  (`/etc/chromium/native-messaging-hosts/com.piplayer.orb.json` ->
+  `/opt/piplayer/browser/bin/piplayer-orb-host`, caller origin checked), which runs
+  `piplayer-orb-overlay show` (never a toggle) with `PIPLAYER_OVERLAY_GRACE=1.5`: the seconds the
+  overlay ignores input (default 0.8), so the hand that just clicked can move away.
 - **Audio.** Chromium plays through the player's PipeWire session like every other source, so the
   overlay reacts to it too.
 - **Settings** (`piplayer.env`, all optional): `PIPLAYER_BROWSER_URL`, `PIPLAYER_BROWSER_IDLE_MIN`,
