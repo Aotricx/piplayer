@@ -4,7 +4,7 @@
 # Reads config.env (see config.example.env). Output: out/piplayer.img (+ .sha256), log: out/build.log
 # Env overrides (mostly for testing):
 #   PIPLAYER_CONFIG=<file>    config path (same as --config)
-#   PIPLAYER_SRC=<dir>        dir holding audio/ cast/ orb/            (default: repo root)
+#   PIPLAYER_SRC=<dir>        dir holding the component dirs           (default: repo root)
 #   PIPLAYER_OUT=<file>       output image path                        (default: out/piplayer.img)
 #   PIPLAYER_GROW_MB=3072     rootfs growth for the install workspace
 #   PIPLAYER_SLACK_MB=384     free space left in the shrunken image (it auto-grows to the card on first boot)
@@ -52,7 +52,8 @@ echo "  ssh key: $PP_SSH_PUBKEY"
 if [ -n "$PP_PLAYER_PASSWORD" ]; then echo "  player password: set (console login only; SSH is key-only)"
 else echo "  player password: locked (SSH key only)"; fi
 [ -z "$PP_EXTRA_CA_FILE" ] || echo "  extra build-time CA: $PP_EXTRA_CA_FILE (not installed into the image)"
-for c in audio cast orb; do
+echo "  components: $PP_COMPONENTS"
+for c in $PP_COMPONENTS; do
   [ -f "$SRC/$c/install.sh" ] || [ "${PIPLAYER_REQUIRE_ALL:-1}" != 1 ] || pp_die "$SRC/$c/install.sh missing (PIPLAYER_REQUIRE_ALL=1)"
 done
 

@@ -62,7 +62,7 @@ step "base setup in chroot"
 chroot "$M" env DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 bash /tmp/piplayer-build/base.sh
 
 step "component installers"
-for c in audio cast orb; do
+for c in $(cat /stage/components); do   # validated list, in install order (see lib.sh)
   if [ -f "/src/$c/install.sh" ]; then
     echo ">> installing component: $c"
     rm -rf "$M/tmp/piplayer-src/$c"; mkdir -p "$M/tmp/piplayer-src"

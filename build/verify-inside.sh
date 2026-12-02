@@ -15,6 +15,7 @@ ok()   { echo "PASS  $*"; }
 bad()  { echo "FAIL  $*"; FAIL=1; }
 chk()  { local d="$1"; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
 sh()   { chroot $M "$@"; }
+has()  { case " $(cat /stage/components) " in *" $1 "*) return 0;; esac; return 1; }
 mount -t tmpfs tmpfs $M/tmp; mount -t tmpfs tmpfs $M/run; mount -t proc proc $M/proc; mount --bind /dev $M/dev
 trap 'umount -l $M/tmp $M/run $M/proc $M/dev 2>/dev/null; umount -l $M/boot/firmware $M 2>/dev/null; losetup -d $R $B 2>/dev/null' EXIT
 cd $M || exit 1
@@ -89,7 +90,49 @@ echo "== enabled units"
 echo "system wants:"; for d in etc/systemd/system/*.wants; do for f in $d/*; do [ -e "$f" ] || [ -L "$f" ] && echo "  $(basename $d)/$(basename $f)"; done; done | grep -E 'piplayer|ssh|avahi|Network|bluetooth|regenerate|rpi-resize|cloud|userconfig|apt|wpa'
 echo "masked: $(find etc/systemd/system -maxdepth 1 -lname /dev/null -printf '%f ')"
 echo "global user wants:"; ls etc/systemd/user/*.wants 2>/dev/null | sed 's/^/  /'
-chk "units: stub orb/cast/audio enabled" bash -c 'test -L etc/systemd/system/multi-user.target.wants/piplayer-orb.service && test -L etc/systemd/user/default.target.wants/piplayer-cast.service'
+chk "units: orb enabled" test -L etc/systemd/system/multi-user.target.wants/piplayer-orb.service
+chk "units: AirPlay enabled" test -L etc/systemd/user/default.target.wants/piplayer-shairport.service
+echo "components: $(cat /stage/components)"
+for c in cast browser connect; do
+  has $c || chk "$c: left out of COMPONENTS, so not installed" bash -c "! test -e opt/piplayer/$c"
+done
+if has cast; then
+  chk "cast: unit enabled" test -L etc/systemd/user/default.target.wants/piplayer-cast.service
+fi
+if has connect; then
+  echo "== connect (Spotify Connect + UPnP)"
+  chk "connect: go-librespot pinned binary installed + executable" bash -c 'test -x opt/piplayer/connect/go-librespot && grep -q "^v[0-9]" opt/piplayer/connect/go-librespot.version'
+  chk "connect: gmediarender installed" test -x usr/bin/gmediarender
+  chk "connect: scripts installed + parse" bash -c '(cd opt/piplayer/connect && test -x piplayer-spotify && test -x piplayer-upnp && bash -n piplayer-spotify && bash -n piplayer-upnp) && chroot . python3 -c "import sys; [compile(open(\"/opt/piplayer/connect/\" + f).read(), f, \"exec\") for f in sys.argv[1:]]" spotify_meta.py upnp_meta.py exclusive.py connect_np.py upnp_client.py'
+  chk "connect: 5 user units enabled globally" bash -c 'for u in piplayer-spotify piplayer-spotify-meta piplayer-upnp piplayer-upnp-meta piplayer-exclusive; do test -L etc/systemd/user/default.target.wants/$u.service || exit 1; done'
+  chk "connect: distro gmediarender service masked (exactly one renderer: ours)" bash -c '[ "$(readlink etc/systemd/system/gmediarender.service)" = /dev/null ]'
+  chk "connect: upnp unit stops with SIGINT (gmediarender ignores SIGTERM)" grep -q '^KillSignal=SIGINT' etc/systemd/user/piplayer-upnp.service
+  chk "connect: gstreamer pulsesink + libav + python websockets present" bash -c 'ls usr/lib/*/gstreamer-1.0/libgstpulseaudio.so usr/lib/*/gstreamer-1.0/libgstlibav.so >/dev/null && chroot . python3 -c "import websockets.sync.client"'
+fi
+if has browser; then
+  echo "== browser mode"
+  chk "browser: scripts installed + executable" bash -c 'for f in piplayer-browser-session piplayer-browser-stop piplayer-session-apps piplayer-orb-overlay piplayer-mode piplayer-input piplayer-mpris-bridge; do test -x opt/piplayer/browser/bin/$f || exit 1; done'
+  chk "browser: bash scripts parse" bash -c 'for f in piplayer-browser-session piplayer-browser-stop piplayer-session-apps piplayer-orb-overlay piplayer-mode; do bash -n opt/piplayer/browser/bin/$f || exit 1; done'
+  chk "browser: python scripts compile" bash -c 'for f in piplayer-input piplayer-mpris-bridge; do chroot . python3 -c "import sys; compile(open(sys.argv[1]).read(), sys.argv[1], \"exec\")" /opt/piplayer/browser/bin/$f || exit 1; done'
+  chk "browser: chromium, labwc, swayidle, wayland-info, wlrctl, wtype installed" bash -c 'for b in chromium labwc swayidle wayland-info wlrctl wtype; do test -x usr/bin/$b || exit 1; done'
+  chk "browser: chromium sandbox helper installed setuid" test -u usr/lib/chromium/chrome-sandbox
+  chk "browser: unit closes chromium cleanly on stop (keeps the sign-in)" grep -q '^ExecStop=/opt/piplayer/browser/bin/piplayer-browser-stop' etc/systemd/system/piplayer-browser.service
+  chk "browser: python3-evdev, dbus, gi importable" chroot . python3 -c "import evdev, dbus, gi"
+  chk "browser: SDL2 can load Wayland (libwayland-egl, libxkbcommon)" bash -c 'chroot . ldconfig -p | grep -q libwayland-egl && chroot . ldconfig -p | grep -q libxkbcommon'
+  chk "browser: orb binary installed" test -x opt/piplayer/orb/piplayer-orb
+  chk "browser: chromium policy is valid JSON" jq -e . etc/chromium/policies/managed/piplayer.json
+  chk "browser: labwc config is well-formed XML" bash -c 'for f in rc.xml menu.xml; do chroot . python3 -c "import sys,xml.etree.ElementTree as E; E.parse(sys.argv[1])" /opt/piplayer/browser/labwc/$f || exit 1; done'
+  chk "browser: labwc keybinds F9 / C-F9 / C-A-BackSpace present" bash -c 'grep -q "key=\"F9\"" opt/piplayer/browser/labwc/rc.xml && grep -q "key=\"C-F9\"" opt/piplayer/browser/labwc/rc.xml && grep -q "C-A-BackSpace" opt/piplayer/browser/labwc/rc.xml'
+  chk "browser: seatd installed + enabled (compositor gets GPU/input through it)" bash -c 'test -x usr/sbin/seatd -o -x usr/bin/seatd && test -L etc/systemd/system/multi-user.target.wants/seatd.service'
+  chk "browser: sudoers drop-in valid" bash -c 'chroot . visudo -cf /etc/sudoers.d/020_piplayer-browser'
+  chk "browser: input listener enabled at boot" test -L etc/systemd/system/multi-user.target.wants/piplayer-input.service
+  chk "browser: session is NOT enabled at boot (default boot = direct orb)" bash -c '! ls etc/systemd/system/*.wants/piplayer-browser.service 2>/dev/null | grep -q .'
+  chk "browser: direct orb still enabled" test -L etc/systemd/system/multi-user.target.wants/piplayer-orb.service
+  chk "browser: orb unit conflicts with browser + waits for hand-over" bash -c 'grep -q "^Conflicts=.*piplayer-browser.service" etc/systemd/system/piplayer-orb.service && grep -q "piplayer-browser.service" etc/systemd/system/piplayer-orb.service && grep -q "ExecStartPre=.*ActiveState" etc/systemd/system/piplayer-orb.service'
+  chk "browser: session unit conflicts with orb and always falls back to it" bash -c 'u=etc/systemd/system/piplayer-browser.service; grep -q "^Conflicts=.*piplayer-orb.service" $u && grep -q "^OnFailure=piplayer-orb.service" $u && grep -q "^OnSuccess=piplayer-orb.service" $u && grep -q "^Type=notify" $u && grep -q "^WatchdogSec=" $u && grep -q "^Environment=LIBSEAT_BACKEND=seatd" $u'
+  chk "browser: no chromium accessibility-forcing mods (rpi-chromium-mods absent)" bash -c '! test -e etc/chromium.d/00-rpi-vars'
+  chk "browser: orb knows how to run as overlay" grep -aq -e '--overlay' opt/piplayer/orb/piplayer-orb
+fi
 echo "== systemd-analyze verify (offline --root)"
 for u in etc/systemd/system/piplayer-*.service etc/systemd/user/piplayer-*.service; do
   [ -e "$u" ] || continue

@@ -27,12 +27,16 @@ pp_expand_tilde() { # leading ~ -> $HOME
   else printf '%s' "$1"; fi
 }
 
+# Every component, in install order. audio (the sound system) and orb (the screen) are required.
+PP_ALL_COMPONENTS="audio cast orb browser connect"
+pp_has_component() { case " $PP_COMPONENTS " in *" $1 "*) return 0;; esac; return 1; }
+
 # pp_load_config <file>   -> sets PP_* variables (defaults applied). Missing file = all defaults.
 pp_load_config() {
   local file="$1" line key val
   PP_WIFI_SSID=""; PP_WIFI_PSK=""; PP_WIFI_COUNTRY="US"; PP_TIMEZONE="Etc/UTC"
   PP_HOSTNAME="piplayer"; PP_DEVICE_NAME="PiPlayer"; PP_SSH_PUBKEY=""
-  PP_PLAYER_PASSWORD=""; PP_EXTRA_CA_FILE=""
+  PP_PLAYER_PASSWORD=""; PP_EXTRA_CA_FILE=""; PP_COMPONENTS="$PP_ALL_COMPONENTS"
   [ -f "$file" ] || return 0
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line%$'\r'}"
@@ -50,6 +54,7 @@ pp_load_config() {
       DEVICE_NAME) [ -n "$val" ] && PP_DEVICE_NAME="$val";;
       SSH_PUBKEY) PP_SSH_PUBKEY="$val";;     PLAYER_PASSWORD) PP_PLAYER_PASSWORD="$val";;
       EXTRA_CA_FILE) PP_EXTRA_CA_FILE="$val";;
+      COMPONENTS) [ -n "$val" ] && PP_COMPONENTS="$val";;
       *) pp_warn "unknown key $key in $file (ignored)";;
     esac
   done < "$file"
@@ -106,6 +111,15 @@ pp_validate() {
     elif ! grep -q 'BEGIN CERTIFICATE' "$PP_EXTRA_CA_FILE"; then e "EXTRA_CA_FILE has no PEM certificate (-----BEGIN CERTIFICATE-----)."; fi
   fi
   case "$PP_PLAYER_PASSWORD" in *[[:cntrl:]]*) e "PLAYER_PASSWORD contains control characters.";; esac
+  local words=() c ordered=""
+  read -r -a words <<<"$PP_COMPONENTS"        # split without expanding globs
+  PP_COMPONENTS="${words[*]-}"
+  for c in ${words[@]+"${words[@]}"}; do
+    case " $PP_ALL_COMPONENTS " in *" $c "*) ;; *) e "COMPONENTS: unknown component '$c' (choose from: $PP_ALL_COMPONENTS).";; esac
+  done
+  { pp_has_component audio && pp_has_component orb; } || e "COMPONENTS must include audio and orb (the sound system and the screen)."
+  for c in $PP_ALL_COMPONENTS; do ! pp_has_component "$c" || ordered="$ordered $c"; done
+  [ $bad = 1 ] || PP_COMPONENTS="${ordered# }"
   return $bad
 }
 
@@ -121,6 +135,7 @@ pp_stage() {
   printf '%s' "$PP_HOSTNAME"       > "$d/hostname"
   printf '%s' "$PP_DEVICE_NAME"    > "$d/devname"
   printf '%s' "$PP_PLAYER_PASSWORD" > "$d/password"
+  printf '%s' "$PP_COMPONENTS"      > "$d/components"
   cp "$PP_SSH_PUBKEY" "$d/authorized_keys"
   : > "$d/ca.pem"
   [ -n "$PP_EXTRA_CA_FILE" ] && cp "$PP_EXTRA_CA_FILE" "$d/ca.pem"

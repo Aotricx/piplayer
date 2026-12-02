@@ -2,11 +2,14 @@
 # PiPlayer helper (run from your Mac or Linux machine).  ./piplayer <command>
 #   status    what's running on the Pi + what's playing
 #   logs      follow all PiPlayer logs live (Ctrl+C to stop)
-#   restart   restart the orb, cast receiver and AirPlay (music app state is kept)
+#   restart   restart the orb and the receivers (a running browser session is left alone)
 #   update    update yt-dlp now (fixes "YouTube won't play" after YouTube changes)
 #   code      show the YouTube "Link with TV code" codes
 #   ssh       open a shell on the Pi
 #   reboot    reboot the Pi
+#   browser   switch the Pi to browser mode (Chromium + YouTube Music on the Pi's own screen)
+#   orb       switch the Pi back to the plain orb
+#   deploy-browser  install/update browser mode and the matching orb on a running Pi, no reflash
 #   build     build out/piplayer.img from config.env   (extra args: --config file)
 #   verify    check the built image against config.env
 #   flash     write out/piplayer.img to an SD card (macOS/Linux; or use Raspberry Pi Imager)
@@ -21,22 +24,43 @@ SSH=(ssh -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new)
 [ -n "$PP_SSH_PUBKEY" ] && [ -f "${PP_SSH_PUBKEY%.pub}" ] && SSH+=(-i "${PP_SSH_PUBKEY%.pub}")
 SSH+=("player@$HOST")
 U='XDG_RUNTIME_DIR=/run/user/1000 systemctl --user'
-USER_UNITS='piplayer-cast piplayer-shairport piplayer-airplay-meta piplayer-bt-agent piplayer-bt-nowplaying pipewire pipewire-pulse wireplumber'
+USER_UNITS='piplayer-cast piplayer-shairport piplayer-airplay-meta piplayer-bt-agent piplayer-bt-nowplaying piplayer-spotify piplayer-spotify-meta piplayer-upnp piplayer-upnp-meta piplayer-exclusive pipewire pipewire-pulse wireplumber'
+
+# switch_to <unit>: hand the display over, wait up to 30 s, fail if the unit never became active
+switch_to() {
+  "${SSH[@]}" "sudo systemctl start --no-block $1; for i in \$(seq 1 30); do s=\$(systemctl is-active $1); [ \"\$s\" = active ] && break; sleep 1; done; echo \"$1: \$s\"; [ \"\$s\" = active ]"
+}
 
 cmd="${1:-status}"; [ $# -gt 0 ] && shift
 case "$cmd" in
   status)
     "${SSH[@]}" "systemctl --no-pager is-active piplayer-orb bluetooth | paste -sd' '; \
       for u in $USER_UNITS; do printf '%-24s %s\n' \$u \"\$($U is-active \$u)\"; done; \
+      echo; echo \"mode: \$(systemctl is-active -q piplayer-browser && echo browser || echo orb)   input listener: \$(systemctl is-active piplayer-input)\"; \
+      echo \"receivers up (spotify/upnp): \$(cd /run/user/1000/piplayer 2>/dev/null && ls up-*.json 2>/dev/null | sed 's/^up-//; s/.json\$//' | paste -sd' ' -)\"; \
       echo; cat /run/user/1000/piplayer/nowplaying-*.json 2>/dev/null; echo; uptime" ;;
-  logs)    "${SSH[@]}" "journalctl -f -n 50 -u piplayer-orb _UID=1000" ;;
-  restart) "${SSH[@]}" "sudo systemctl restart piplayer-orb; $U restart piplayer-cast piplayer-shairport" ;;
+  logs)    "${SSH[@]}" "journalctl -f -n 50 _UID=1000 + UNIT=piplayer-orb.service + UNIT=piplayer-browser.service + UNIT=piplayer-input.service" ;;
+  restart)
+    units=piplayer-shairport
+    ! pp_has_component cast    || units="piplayer-cast $units"
+    ! pp_has_component connect || units="$units piplayer-spotify piplayer-upnp"
+    # the orb and browser mode take turns owning the screen: restarting the orb would end the session
+    "${SSH[@]}" "systemctl is-active -q piplayer-browser || sudo systemctl restart piplayer-orb; $U restart $units" ;;
   update)  "${SSH[@]}" "$U start piplayer-cast-update.service && $U status --no-pager piplayer-cast-update.service | tail -5" ;;
   code)    "${SSH[@]}" "cat /run/user/1000/piplayer/cast-pairing-code.txt" ;;
   ssh)     exec "${SSH[@]}" ;;
   reboot)  "${SSH[@]}" "sudo reboot" || true ;;
+  browser) switch_to piplayer-browser ;;
+  orb)     switch_to piplayer-orb ;;
+  deploy-browser)
+    # COPYFILE_DISABLE / --no-xattrs: keep macOS metadata out of the archive
+    COPYFILE_DISABLE=1 tar --no-xattrs --exclude orb/tests --exclude orb/orb --exclude __pycache__ -czf - orb browser | "${SSH[@]}" \
+      "sudo rm -rf /tmp/piplayer-src && mkdir -p /tmp/piplayer-src && tar -C /tmp/piplayer-src -xzf - && \
+       cd /tmp/piplayer-src/orb && sudo bash install.sh && cd ../browser && sudo bash install.sh && \
+       sudo systemctl daemon-reload && sudo systemctl start seatd && sudo systemctl restart piplayer-input && \
+       sudo systemctl restart piplayer-orb && systemctl is-active seatd piplayer-orb piplayer-input" ;;
   build)   exec build/build.sh "$@" ;;
   verify)  exec build/verify-image.sh "$@" ;;
   flash)   exec build/flash.sh "$@" ;;
-  *)       sed -n '2,13p' "$0"; exit 1 ;;
+  *)       sed -n '2,16p' "$0"; exit 1 ;;
 esac
