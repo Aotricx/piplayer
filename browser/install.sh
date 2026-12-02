@@ -48,7 +48,13 @@ apt-get install -y --no-install-recommends \
 
 # --- code ---------------------------------------------------------------------------------------
 install -d -m 0755 /opt/piplayer "$DEST" "$DEST/bin" "$DEST/labwc" "$DEST/tests"
-for f in "$SRC"/bin/*; do install -m 0755 "$f" "$DEST/bin/$(basename "$f")"; done
+# the "Orb" button extension (loaded by piplayer-session-apps with --load-extension); replaced wholesale
+# so a file dropped in a newer version does not linger
+rm -rf "$DEST/extension"; install -d -m 0755 "$DEST/extension" "$DEST/extension/icons"
+install -m 0644 "$SRC"/extension/*.js "$SRC"/extension/manifest.json "$DEST/extension/"
+install -m 0644 "$SRC"/extension/icons/*.png "$DEST/extension/icons/"
+python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$DEST/extension/manifest.json"
+for f in "$SRC"/bin/*; do [ -f "$f" ] || continue; install -m 0755 "$f" "$DEST/bin/$(basename "$f")"; done
 install -m 0644 "$SRC"/config/labwc/* "$DEST/labwc/"
 install -m 0644 "$SRC"/tests/*.py "$DEST/tests/" 2>/dev/null || true
 python3 -m py_compile "$DEST/bin/piplayer-input" "$DEST/bin/piplayer-mpris-bridge" 2>/dev/null || true
@@ -58,6 +64,11 @@ find "$DEST" -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null || t
 install -d -m 0755 /etc/chromium/policies/managed
 install -m 0644 "$SRC/config/chromium-policy.json" /etc/chromium/policies/managed/piplayer.json
 python3 -c 'import json,sys; json.load(open(sys.argv[1]))' /etc/chromium/policies/managed/piplayer.json
+
+# --- native messaging host for the Orb button: where Debian/Raspberry Pi OS Chromium looks ------------
+install -d -m 0755 /etc/chromium/native-messaging-hosts
+install -m 0644 "$SRC/config/com.piplayer.orb.json" /etc/chromium/native-messaging-hosts/com.piplayer.orb.json
+python3 -c 'import json,sys; json.load(open(sys.argv[1]))' /etc/chromium/native-messaging-hosts/com.piplayer.orb.json
 
 # --- let player switch modes without a password (also covered by the base NOPASSWD rule) -------------
 install -d -m 0750 /etc/sudoers.d

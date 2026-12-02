@@ -111,9 +111,9 @@ if has connect; then
 fi
 if has browser; then
   echo "== browser mode"
-  chk "browser: scripts installed + executable" bash -c 'for f in piplayer-browser-session piplayer-browser-stop piplayer-session-apps piplayer-orb-overlay piplayer-mode piplayer-input piplayer-mpris-bridge; do test -x opt/piplayer/browser/bin/$f || exit 1; done'
+  chk "browser: scripts installed + executable" bash -c 'for f in piplayer-browser-session piplayer-browser-stop piplayer-session-apps piplayer-orb-overlay piplayer-mode piplayer-input piplayer-mpris-bridge piplayer-orb-host; do test -x opt/piplayer/browser/bin/$f || exit 1; done'
   chk "browser: bash scripts parse" bash -c 'for f in piplayer-browser-session piplayer-browser-stop piplayer-session-apps piplayer-orb-overlay piplayer-mode; do bash -n opt/piplayer/browser/bin/$f || exit 1; done'
-  chk "browser: python scripts compile" bash -c 'for f in piplayer-input piplayer-mpris-bridge; do chroot . python3 -c "import sys; compile(open(sys.argv[1]).read(), sys.argv[1], \"exec\")" /opt/piplayer/browser/bin/$f || exit 1; done'
+  chk "browser: python scripts compile" bash -c 'for f in piplayer-input piplayer-mpris-bridge piplayer-orb-host; do chroot . python3 -c "import sys; compile(open(sys.argv[1]).read(), sys.argv[1], \"exec\")" /opt/piplayer/browser/bin/$f || exit 1; done'
   chk "browser: chromium, labwc, swayidle, wayland-info, wlrctl, wtype installed" bash -c 'for b in chromium labwc swayidle wayland-info wlrctl wtype; do test -x usr/bin/$b || exit 1; done'
   chk "browser: chromium sandbox helper installed setuid" test -u usr/lib/chromium/chrome-sandbox
   chk "browser: unit closes chromium cleanly on stop (keeps the sign-in)" grep -q '^ExecStop=/opt/piplayer/browser/bin/piplayer-browser-stop' etc/systemd/system/piplayer-browser.service
@@ -121,6 +121,11 @@ if has browser; then
   chk "browser: SDL2 can load Wayland (libwayland-egl, libxkbcommon)" bash -c 'chroot . ldconfig -p | grep -q libwayland-egl && chroot . ldconfig -p | grep -q libxkbcommon'
   chk "browser: orb binary installed" test -x opt/piplayer/orb/piplayer-orb
   chk "browser: chromium policy is valid JSON" jq -e . etc/chromium/policies/managed/piplayer.json
+  chk "browser: Orb button extension installed (manifest, scripts, icons)" bash -c 'cd opt/piplayer/browser/extension && jq -e ".manifest_version==3 and (.key|length>100)" manifest.json >/dev/null && test -s background.js && test -s content.js && test -s icons/16.png && test -s icons/128.png'
+  chk "browser: native messaging host manifest for the extension's fixed ID" bash -c 'jq -e ".name==\"com.piplayer.orb\" and .path==\"/opt/piplayer/browser/bin/piplayer-orb-host\" and (.allowed_origins==[\"chrome-extension://kckafbaeffkpobofheokajphiaplkfof/\"])" etc/chromium/native-messaging-hosts/com.piplayer.orb.json'
+  chk "browser: policy pins the extension to the toolbar" jq -e '.ExtensionSettings["kckafbaeffkpobofheokajphiaplkfof"].toolbar_pin=="force_pinned"' etc/chromium/policies/managed/piplayer.json
+  chk "browser: session loads the extension (--load-extension)" grep -q -- '--load-extension=/opt/piplayer/browser/extension' opt/piplayer/browser/bin/piplayer-session-apps
+  chk "browser: overlay script has show" grep -q 'show)' opt/piplayer/browser/bin/piplayer-orb-overlay
   chk "browser: labwc config is well-formed XML" bash -c 'for f in rc.xml menu.xml; do chroot . python3 -c "import sys,xml.etree.ElementTree as E; E.parse(sys.argv[1])" /opt/piplayer/browser/labwc/$f || exit 1; done'
   chk "browser: labwc keybinds F9 / C-F9 / C-A-BackSpace present" bash -c 'grep -q "key=\"F9\"" opt/piplayer/browser/labwc/rc.xml && grep -q "key=\"C-F9\"" opt/piplayer/browser/labwc/rc.xml && grep -q "C-A-BackSpace" opt/piplayer/browser/labwc/rc.xml'
   chk "browser: seatd installed + enabled (compositor gets GPU/input through it)" bash -c 'test -x usr/sbin/seatd -o -x usr/bin/seatd && test -L etc/systemd/system/multi-user.target.wants/seatd.service'

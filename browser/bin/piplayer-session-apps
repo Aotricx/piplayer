@@ -77,6 +77,7 @@ FLAGS=(
   --no-first-run --no-default-browser-check --noerrdialogs
   --disable-session-crashed-bubble --hide-crash-restore-bubble --disable-infobars
   "--disable-features=Translate,MediaRouter,GlobalMediaControls"
+  --load-extension=/opt/piplayer/browser/extension   # the "Orb" button (unbranded Chromium still honours this)
   --disk-cache-dir="$CACHE" --disk-cache-size=104857600
 )
 # Small Pis (2 GB): let Chromium trade a little speed for a lot of memory.

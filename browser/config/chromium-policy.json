@@ -23,5 +23,10 @@
   "PrivacySandboxPromptEnabled": false,
   "DefaultNotificationsSetting": 2,
   "DefaultCookiesSetting": 1,
-  "HardwareAccelerationModeEnabled": true
+  "HardwareAccelerationModeEnabled": true,
+  "ExtensionSettings": {
+    "kckafbaeffkpobofheokajphiaplkfof": {
+      "toolbar_pin": "force_pinned"
+    }
+  }
 }

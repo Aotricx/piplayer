@@ -1,0 +1,7 @@
+{
+  "name": "com.piplayer.orb",
+  "description": "PiPlayer: show the orb over the browser",
+  "path": "/opt/piplayer/browser/bin/piplayer-orb-host",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://kckafbaeffkpobofheokajphiaplkfof/"]
+}
