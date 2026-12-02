@@ -3,7 +3,9 @@ Description=PiPlayer orb (SDL2 KMSDRM nebula renderer)
 After=user@1000.service systemd-user-sessions.service
 Wants=user@1000.service
 # The orb owns tty1 and the display; a getty there would fight over the VT.
-Conflicts=getty@tty1.service
+# Browser mode (browser/: labwc + Chromium) takes the display from the orb and gives it back
+# (see piplayer-browser.service); the two never run together.
+Conflicts=getty@tty1.service piplayer-browser.service
 StartLimitIntervalSec=0
 
 [Service]
@@ -32,6 +34,9 @@ StandardOutput=journal
 StandardError=journal
 # root-run (+): stop the fbcon cursor blinking behind the orb; harmless if absent.
 ExecStartPre=+-/bin/sh -c 'echo 0 > /sys/class/graphics/fbcon/cursor_blink'
+# Coming back from browser mode: wait (bounded) until the browser session has released the display
+# (DRM master) before opening it, so the first start succeeds instead of failing once and restarting.
+ExecStartPre=-/bin/sh -c 'i=0; while [ $i -lt 100 ]; do case "$(/usr/bin/systemctl show -p ActiveState --value piplayer-browser.service 2>/dev/null)" in active|activating|deactivating|reloading) sleep 0.2; i=$((i+1));; *) break;; esac; done'
 # Wait (bounded) for a DRM card with a connector so early boot / slow HDMI doesn't burn restarts.
 ExecStartPre=-/bin/sh -c 'i=0; while [ $i -lt 20 ] && ! ls /dev/dri/card* >/dev/null 2>&1; do sleep 0.5; i=$((i+1)); done'
 ExecStart=/opt/piplayer/orb/piplayer-orb

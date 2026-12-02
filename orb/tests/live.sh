@@ -16,10 +16,22 @@ while True:
     out.write(struct.pack('<%df'%n,*buf)); out.flush(); t+=n; time.sleep(0.02)
 PY
 chmod +x fakebin/parec
+# Is the fake recorder running? (No pgrep in this container; match only a process that IS it, not any
+# shell whose command line merely mentions the path.)
+recorder_running() {
+  local f
+  for f in /proc/[0-9]*/cmdline; do
+    { tr '\0' ' ' < "$f" | grep -q '^[^ ]*python3 [^ ]*fakebin/parec '; } 2>/dev/null && return 0
+  done
+  return 1
+}
 export SDL_VIDEODRIVER=offscreen
-echo "--- with fake parec, 8s then SIGTERM"
+echo "--- with fake parec, 66s then SIGTERM"
 PATH=/tmp/fakebin:$PATH ./orb --windowed 1280x800 --nowplaying-dir /tmp/empty > live.log 2>&1 &
-P=$!; sleep 66; kill -TERM $P; wait $P; echo "exit=$?"; cat live.log; pgrep parec && echo "LEAKED parec" || echo "parec reaped"
+P=$!; sleep 66
+if recorder_running; then echo "recorder running (detector works)"; else echo "FAIL: recorder not seen while the orb runs"; fi
+kill -TERM $P; wait $P; echo "exit=$?"; cat live.log
+if recorder_running; then echo "FAIL: LEAKED parec"; exit 1; else echo "parec reaped"; fi
 echo "--- no parec (retry), 5s"
 ./orb --windowed 1280x800 > live2.log 2>&1 &
 P=$!; sleep 5; kill -TERM $P; wait $P; echo "exit=$?"; cat live2.log

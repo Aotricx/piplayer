@@ -12,10 +12,14 @@
 #include <SDL_ttf.h>
 #include <SDL_opengles2.h>
 
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <math.h>
+#include <net/if.h>
+#include <netinet/in.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -46,6 +50,7 @@ typedef struct {
     int fps;               /* record frame rate */
     float seconds;         /* record length (after warm-up) */
     int no_audio;
+    int overlay;           /* Wayland overlay under the browser session: any input closes it */
     const char *np_dir;
     float fixed_scale; /* >0 disables adaptation */
 } opts_t;
@@ -925,7 +930,7 @@ static tex_t tex_from_surface(SDL_Surface *s) {
 }
 static void tex_free(tex_t *t) { if (t->tex) glDeleteTextures(1, &t->tex); t->tex = 0; t->w = t->h = 0; }
 
-static TTF_Font *f_title, *f_artist, *f_title_cjk, *f_artist_cjk, *f_small;
+static TTF_Font *f_title, *f_artist, *f_title_cjk, *f_artist_cjk, *f_small, *f_name, *f_label;
 static int have_fonts = 0;
 
 static TTF_Font *open_first(const char *const *paths, int px) {
@@ -950,10 +955,12 @@ static void fonts_open(int H) {
     if (ap < 10) ap = 10;
     f_title = open_first(title_p, tp);
     f_artist = open_first(art_p, ap);
-    { int sp = (int)(H * 0.0165f); f_small = open_first(art_p, sp < 9 ? 9 : sp); }
+    { int sp = (int)(H * 0.0175f); f_small = open_first(art_p, sp < 9 ? 9 : sp); }
+    { int np_ = (int)(H * 0.046f); f_name = open_first(title_p, np_ < 14 ? 14 : np_); }
+    { int lp = (int)(H * 0.0215f); f_label = open_first(title_p, lp < 10 ? 10 : lp); }
     f_title_cjk = open_first(cjk_p, tp);
     f_artist_cjk = open_first(cjk_p, ap);
-    have_fonts = f_title && f_artist;
+    have_fonts = f_title && f_artist && f_small && f_name && f_label;
     if (!have_fonts) fprintf(stderr, "orb: no usable font found; overlay text disabled\n");
 }
 
@@ -1052,6 +1059,355 @@ static tex_t load_art(const char *path, int target) {
 }
 
 /* ------------------------------------------------------------------ */
+/* idle "how to connect" panel                                        */
+/* ------------------------------------------------------------------ */
+/* Shown after a few idle seconds: the device name on top, one small column per way to
+ * connect along the bottom. A column only exists when that service is installed, so a
+ * stripped-down image just shows fewer columns (or only the name). */
+enum { SRC_YOUTUBE, SRC_SPOTIFY, SRC_AIRPLAY, SRC_BLUETOOTH, SRC_UPNP, SRC_BROWSER, SRC_COUNT };
+static const char *const SRC_KEY[SRC_COUNT] = {"youtube", "spotify", "airplay", "bluetooth", "upnp", "browser"};
+
+static int unit_installed(const char *name) {
+    static const char *const dirs[] = {"/etc/systemd/user", "/etc/systemd/system",
+                                       "/usr/lib/systemd/user", "/usr/lib/systemd/system", NULL};
+    char p[300];
+    for (int i = 0; dirs[i]; i++) {
+        snprintf(p, sizeof p, "%s/%s.service", dirs[i], name);
+        if (access(p, F_OK) == 0) return 1;
+    }
+    return 0;
+}
+
+/* Tiny bounded lookup of `"key": true|false` in a small JSON-ish buffer (NUL-terminated).
+ * Returns 1/0, or -1 when the key is absent or not a boolean. */
+static int json_flag(const char *buf, const char *key) {
+    char pat[40];
+    snprintf(pat, sizeof pat, "\"%.30s\"", key);
+    const char *p = strstr(buf, pat);
+    if (!p) return -1;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != ':') return -1;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (!strncmp(p, "true", 4)) return 1;
+    if (!strncmp(p, "false", 5)) return 0;
+    return -1;
+}
+
+static int np_file_exists(const char *name) {
+    char path[640];
+    snprintf(path, sizeof path, "%s/%s", np_dir_resolve(), name);
+    return access(path, F_OK) == 0;
+}
+
+static int read_np_file(const char *name, char *buf, size_t cap) {
+    char path[640];
+    snprintf(path, sizeof path, "%s/%s", np_dir_resolve(), name);
+    size_t len = 0; double mt;
+    buf[0] = 0;
+    if (!read_small_file(path, buf, cap - 1, &len, &mt)) return 0;
+    buf[len] = 0;
+    return 1;
+}
+
+/* Which sources to list. $XDG_RUNTIME_DIR/piplayer/sources.json (`{"spotify":true,...}`)
+ * wins when it names a source; otherwise the installed units decide (Spotify and UPnP: their live
+ * up-<source>.json marker, written only while the receiver is actually up). The browser entry also
+ * needs a keyboard (input.json written by piplayer-input). Returns a bitmask. */
+static unsigned sources_detect(void) {
+    static char sj[1025], ij[1025];
+    int have_s = read_np_file("sources.json", sj, sizeof sj);
+    int have_i = read_np_file("input.json", ij, sizeof ij);
+    unsigned m = 0;
+    for (int k = 0; k < SRC_COUNT; k++) {
+        int v = have_s ? json_flag(sj, SRC_KEY[k]) : -1;
+        if (v < 0) {
+            switch (k) {
+            case SRC_YOUTUBE:   v = access("/opt/piplayer/cast", F_OK) == 0; break;
+            /* receivers that publish up-<source>.json only while they are really up: no file, no entry */
+            case SRC_SPOTIFY:   v = np_file_exists("up-spotify.json"); break;
+            case SRC_AIRPLAY:   v = unit_installed("piplayer-shairport"); break;
+            case SRC_BLUETOOTH: v = unit_installed("piplayer-bt-agent"); break;
+            case SRC_UPNP:      v = np_file_exists("up-upnp.json"); break;
+            case SRC_BROWSER:   v = unit_installed("piplayer-browser"); break;
+            default: v = 0;
+            }
+        }
+        if (k == SRC_BROWSER) v = v && have_i && json_flag(ij, "keyboard") == 1;
+        if (v) m |= 1u << k;
+    }
+    return m;
+}
+
+/* "piplayer.local  ·  192.168.1.23" for the SSH-minded; empty when nothing is known. */
+static void net_line(char *out, size_t cap) {
+    char host[80] = "", ip[48] = "";
+    if (gethostname(host, sizeof host - 1) != 0) host[0] = 0;
+    host[sizeof host - 1] = 0;
+    for (char *p = host; *p; p++) if ((unsigned char)*p < 0x21 || (unsigned char)*p > 0x7e) { *p = 0; break; }
+    if (host[0] && !strchr(host, '.') && strlen(host) < 60) strcat(host, ".local");
+    struct ifaddrs *ifa = NULL;
+    if (getifaddrs(&ifa) == 0) {
+        for (struct ifaddrs *i = ifa; i; i = i->ifa_next) {
+            if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || !(i->ifa_flags & IFF_UP) || (i->ifa_flags & IFF_LOOPBACK)) continue;
+            if (!strncmp(i->ifa_name, "docker", 6) || !strncmp(i->ifa_name, "veth", 4) || !strncmp(i->ifa_name, "br-", 3)) continue;
+            struct in_addr a = ((struct sockaddr_in *)i->ifa_addr)->sin_addr;
+            if (!inet_ntop(AF_INET, &a, ip, sizeof ip)) ip[0] = 0;
+            if (ip[0]) break;
+        }
+        freeifaddrs(ifa);
+    }
+    if (host[0] && ip[0]) snprintf(out, cap, "%s  \xC2\xB7  %s", host, ip);
+    else snprintf(out, cap, "%s", host[0] ? host : ip);
+}
+
+/* ---- tiny vector glyph rasteriser: monochrome icons, analytic anti-aliasing ---- */
+#define GLY_MAX 128
+static float gly[GLY_MAX * GLY_MAX];
+static int gly_n;
+
+static float sd_seg(float px, float py, float x0, float y0, float x1, float y1) {
+    float dx = x1 - x0, dy = y1 - y0;
+    float t = ((px - x0) * dx + (py - y0) * dy) / (dx * dx + dy * dy + 1e-9f);
+    t = clampf(t, 0.f, 1.f);
+    return hypotf(px - (x0 + t * dx), py - (y0 + t * dy));
+}
+/* every primitive passes a signed-ish distance field `d` (<0 inside) through here */
+static void gly_put(int x, int y, float d) {
+    float c = clampf(0.5f - d * gly_n, 0.f, 1.f);
+    float *v = &gly[y * gly_n + x];
+    if (c > *v) *v = c;
+}
+#define GLY_LOOP for (int y = 0; y < gly_n; y++) for (int x = 0; x < gly_n; x++) { \
+    float px = (x + 0.5f) / gly_n, py = (y + 0.5f) / gly_n;
+#define GLY_END }
+static void g_seg(float x0, float y0, float x1, float y1, float w) {
+    GLY_LOOP gly_put(x, y, sd_seg(px, py, x0, y0, x1, y1) - w * 0.5f); GLY_END
+}
+static void g_path(const float *pt, int n, float w) { for (int i = 0; i + 1 < n; i++) g_seg(pt[2*i], pt[2*i+1], pt[2*i+2], pt[2*i+3], w); }
+static void g_disc(float cx, float cy, float r) {
+    GLY_LOOP gly_put(x, y, hypotf(px - cx, py - cy) - r); GLY_END
+}
+static void g_ring(float cx, float cy, float r, float w) {
+    GLY_LOOP gly_put(x, y, fabsf(hypotf(px - cx, py - cy) - r) - w * 0.5f); GLY_END
+}
+/* arc from angle a0 to a1 (radians, y down, a1 > a0) */
+static void g_arc(float cx, float cy, float r, float a0, float a1, float w) {
+    GLY_LOOP
+        float ang = atan2f(py - cy, px - cx);
+        while (ang < a0) ang += 2 * PI_F;
+        float d;
+        if (ang <= a1) d = fabsf(hypotf(px - cx, py - cy) - r);
+        else {
+            float d0 = hypotf(px - (cx + r * cosf(a0)), py - (cy + r * sinf(a0)));
+            float d1 = hypotf(px - (cx + r * cosf(a1)), py - (cy + r * sinf(a1)));
+            d = d0 < d1 ? d0 : d1;
+        }
+        gly_put(x, y, d - w * 0.5f);
+    GLY_END
+}
+static void g_ellipse(float cx, float cy, float a, float b, float w) {
+    float m = a < b ? a : b;
+    GLY_LOOP
+        float q = hypotf((px - cx) / a, (py - cy) / b);
+        gly_put(x, y, fabsf(q - 1.f) * m - w * 0.5f);
+    GLY_END
+}
+static void g_rrect(float x0, float y0, float x1, float y1, float r, float w) {
+    float hx = (x1 - x0) * 0.5f, hy = (y1 - y0) * 0.5f, cx = x0 + hx, cy = y0 + hy;
+    GLY_LOOP
+        float qx = fabsf(px - cx) - (hx - r), qy = fabsf(py - cy) - (hy - r);
+        float d = hypotf(fmaxf(qx, 0.f), fmaxf(qy, 0.f)) + fminf(fmaxf(qx, qy), 0.f) - r;
+        gly_put(x, y, fabsf(d) - w * 0.5f);
+    GLY_END
+}
+static void g_tri(float x0, float y0, float x1, float y1, float x2, float y2) {
+    float vx[3] = {x0, x1, x2}, vy[3] = {y0, y1, y2};
+    float gx = (x0 + x1 + x2) / 3, gy = (y0 + y1 + y2) / 3;
+    GLY_LOOP
+        float sd = -1e9f;
+        for (int i = 0; i < 3; i++) {
+            int j = (i + 1) % 3;
+            float ex = vx[j] - vx[i], ey = vy[j] - vy[i], l = hypotf(ex, ey) + 1e-9f;
+            float nx = ey / l, ny = -ex / l;
+            if ((gx - vx[i]) * nx + (gy - vy[i]) * ny > 0) { nx = -nx; ny = -ny; }
+            float d = (px - vx[i]) * nx + (py - vy[i]) * ny;
+            if (d > sd) sd = d;
+        }
+        gly_put(x, y, sd);
+    GLY_END
+}
+
+/* One icon per source, drawn on a unit square. Generic shapes only (no brand marks). */
+static tex_t glyph_make(int kind, int px, SDL_Color col) {
+    tex_t none = {0, 0, 0};
+    if (px < 8) px = 8;
+    if (px > GLY_MAX) px = GLY_MAX;
+    gly_n = px;
+    memset(gly, 0, sizeof(float) * px * px);
+    const float w = 0.085f;
+    switch (kind) {
+    case SRC_YOUTUBE: {                       /* cast: screen + radiating arcs */
+        float p[] = {0.08f, 0.40f, 0.08f, 0.22f, 0.92f, 0.22f, 0.92f, 0.78f, 0.44f, 0.78f};
+        g_path(p, 5, w);
+        g_arc(0.08f, 0.78f, 0.20f, -PI_F * 0.5f, 0.f, w);
+        g_arc(0.08f, 0.78f, 0.38f, -PI_F * 0.5f, 0.f, w);
+        g_disc(0.10f, 0.76f, 0.05f);
+        break; }
+    case SRC_SPOTIFY:                         /* a speaker */
+        g_rrect(0.26f, 0.08f, 0.74f, 0.92f, 0.09f, w);
+        g_ring(0.5f, 0.62f, 0.17f, w);
+        g_disc(0.5f, 0.27f, 0.055f);
+        break;
+    case SRC_AIRPLAY: {                       /* screen with a pointer below */
+        float p[] = {0.30f, 0.72f, 0.12f, 0.72f, 0.12f, 0.16f, 0.88f, 0.16f, 0.88f, 0.72f, 0.70f, 0.72f};
+        g_path(p, 6, w);
+        g_tri(0.5f, 0.54f, 0.24f, 0.90f, 0.76f, 0.90f);
+        break; }
+    case SRC_BLUETOOTH: {                     /* the classic angular rune */
+        float p[] = {0.27f, 0.30f, 0.72f, 0.69f, 0.50f, 0.90f, 0.50f, 0.10f, 0.72f, 0.31f, 0.27f, 0.70f};
+        g_path(p, 6, w * 1.05f);
+        break; }
+    case SRC_UPNP:                            /* three linked nodes */
+        g_seg(0.22f, 0.5f, 0.78f, 0.22f, w * 0.8f);
+        g_seg(0.22f, 0.5f, 0.78f, 0.78f, w * 0.8f);
+        g_disc(0.22f, 0.5f, 0.12f); g_disc(0.78f, 0.22f, 0.12f); g_disc(0.78f, 0.78f, 0.12f);
+        break;
+    case SRC_BROWSER:                         /* globe */
+        g_ring(0.5f, 0.5f, 0.40f, w * 0.9f);
+        g_ellipse(0.5f, 0.5f, 0.17f, 0.40f, w * 0.8f);
+        g_seg(0.10f, 0.5f, 0.90f, 0.5f, w * 0.8f);
+        g_seg(0.17f, 0.30f, 0.83f, 0.30f, w * 0.7f);
+        g_seg(0.17f, 0.70f, 0.83f, 0.70f, w * 0.7f);
+        break;
+    default: return none;
+    }
+    SDL_Surface *s = SDL_CreateRGBSurfaceWithFormat(0, px, px, 32, SDL_PIXELFORMAT_RGBA32);
+    if (!s) return none;
+    uint8_t *d = s->pixels;
+    for (int y = 0; y < px; y++)
+        for (int x = 0; x < px; x++) {
+            uint8_t *q = d + (size_t)y * s->pitch + x * 4;
+            q[0] = col.r; q[1] = col.g; q[2] = col.b; q[3] = (uint8_t)(gly[y * px + x] * 255.f + 0.5f);
+        }
+    tex_t t = tex_from_surface(s);
+    SDL_FreeSurface(s);
+    return t;
+}
+
+typedef struct { int kind; tex_t glyph, title, d1, d2; } pentry_t;
+typedef struct {
+    pentry_t e[SRC_COUNT];
+    int n;
+    tex_t name, host;
+    char sig[1200];
+} panel_t;
+
+
+static void panel_free(panel_t *p) {
+    for (int i = 0; i < SRC_COUNT; i++) { tex_free(&p->e[i].glyph); tex_free(&p->e[i].title); tex_free(&p->e[i].d1); tex_free(&p->e[i].d2); }
+    tex_free(&p->name); tex_free(&p->host);
+    p->n = 0; p->sig[0] = 0;
+}
+
+/* (Re)build the panel's textures when anything it shows has changed. */
+static void panel_build(panel_t *p, unsigned mask, const char *name, const char *code, const char *net, int W, int H) {
+    char sig[1200];
+    snprintf(sig, sizeof sig, "%u|%d|%d|%s|%s|%s", mask, W, H, name, code, net);
+    if (p->sig[0] && !strcmp(sig, p->sig)) return;
+    panel_free(p);
+    snprintf(p->sig, sizeof p->sig, "%s", sig);
+    SDL_Color c_name = {226, 233, 252, 255}, c_host = {128, 142, 182, 255};
+    SDL_Color c_gly = {160, 175, 214, 255}, c_t = {206, 215, 241, 255}, c_d = {158, 172, 211, 255}, c_x = {124, 137, 177, 255};
+    int maxw = (int)(W * 0.158f) - (int)(W * 0.008f);
+    p->name = render_line(name, f_name, f_artist_cjk, (int)(W * 0.7f), c_name);
+    p->host = render_line(net, f_small, NULL, (int)(W * 0.7f), c_host);
+    int gpx = (int)(H * 0.040f + 0.5f);
+    for (int k = 0; k < SRC_COUNT; k++) {
+        if (!(mask & (1u << k))) continue;
+        char t[64], d1[300], d2[100] = "";
+        switch (k) {
+        case SRC_YOUTUBE:
+            snprintf(t, sizeof t, "YouTube Music");
+            snprintf(d1, sizeof d1, "Cast \xE2\x86\x92 %s", name);
+            if (code[0]) snprintf(d2, sizeof d2, "TV code  %s", code);
+            break;
+        case SRC_SPOTIFY:
+            snprintf(t, sizeof t, "Spotify");
+            snprintf(d1, sizeof d1, "Devices \xE2\x86\x92 %s", name);
+            snprintf(d2, sizeof d2, "Premium");
+            break;
+        case SRC_AIRPLAY:
+            snprintf(t, sizeof t, "AirPlay");
+            snprintf(d1, sizeof d1, "Choose %s", name);
+            break;
+        case SRC_BLUETOOTH:
+            snprintf(t, sizeof t, "Bluetooth");
+            snprintf(d1, sizeof d1, "Pair with %s", name);
+            break;
+        case SRC_UPNP:
+            snprintf(t, sizeof t, "UPnP / DLNA");
+            snprintf(d1, sizeof d1, "Select %s", name);
+            snprintf(d2, sizeof d2, "BubbleUPnP, Plex\xE2\x80\xA6");
+            break;
+        default:
+            snprintf(t, sizeof t, "Browser");
+            snprintf(d1, sizeof d1, "Press any key");
+            break;
+        }
+        pentry_t *e = &p->e[p->n++];
+        e->kind = k;
+        e->glyph = glyph_make(k, gpx, c_gly);
+        e->title = render_line(t, f_label, NULL, maxw, c_t);
+        e->d1 = render_line(d1, f_small, f_artist_cjk, maxw, c_d);
+        e->d2 = render_line(d2, f_small, NULL, maxw, c_x);
+    }
+}
+
+static void panel_quad(const tex_t *t, float x, float y, float a) {
+    if (!t->tex) return;
+    glBindTexture(GL_TEXTURE_2D, t->tex);
+    glUniform4f(P_tex.u[0], floorf(x), floorf(y), (float)t->w, (float)t->h);
+    glUniform1f(P_tex.u[4], a);
+    draw_quad();
+}
+
+static void panel_draw(const panel_t *p, int W, int H, float a) {
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glUseProgram(P_tex.prog);
+    bind_quad();
+    glActiveTexture(GL_TEXTURE0);
+    glUniform1i(P_tex.u[3], 0);
+    glUniform2f(P_tex.u[1], (float)W, (float)H);
+    glUniform1f(P_tex.u[2], 0.f); glUniform1f(P_tex.u[5], 0.f);
+    /* device name on top, host/IP just under it */
+    float y = H * 0.060f;
+    if (p->name.tex) { panel_quad(&p->name, (W - p->name.w) * 0.5f, y, a * 0.92f); y += p->name.h + 0.004f * H; }
+    if (p->host.tex) panel_quad(&p->host, (W - p->host.w) * 0.5f, y, a * 0.80f);
+    if (p->n < 1) return;
+    /* columns along the bottom, tops aligned */
+    float cw = W * 0.158f;
+    if (cw * p->n > W * 0.94f) cw = W * 0.94f / p->n;
+    float gap1 = 0.013f * H, gap2 = 0.0035f * H, maxh = 0;
+    for (int i = 0; i < p->n; i++) {
+        const pentry_t *e = &p->e[i];
+        float h = (e->glyph.h) + gap1 + e->title.h + gap2 + e->d1.h + (e->d2.tex ? gap2 + e->d2.h : 0);
+        if (h > maxh) maxh = h;
+    }
+    float x0 = (W - cw * p->n) * 0.5f, top = H * 0.962f - maxh;
+    for (int i = 0; i < p->n; i++) {
+        const pentry_t *e = &p->e[i];
+        float cx = x0 + cw * (i + 0.5f), yy = top;
+        panel_quad(&e->glyph, cx - e->glyph.w * 0.5f, yy, a * 0.85f); yy += e->glyph.h + gap1;
+        panel_quad(&e->title, cx - e->title.w * 0.5f, yy, a * 0.95f); yy += e->title.h + gap2;
+        panel_quad(&e->d1, cx - e->d1.w * 0.5f, yy, a * 0.85f); yy += e->d1.h + gap2;
+        panel_quad(&e->d2, cx - e->d2.w * 0.5f, yy, a * 0.75f);
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* shooting stars                                                     */
 /* ------------------------------------------------------------------ */
 typedef struct { int active; float x, y, dx, dy, speed, len, life, age, width; } streak_t;
@@ -1112,7 +1468,7 @@ static void pick_drm_card(void) {
 
 static void usage(void) {
     fprintf(stderr, "usage: piplayer-orb [--windowed WxH] [--snapshot out.png --frames N] [--fake-audio [LEVEL|song]]\n"
-                    "                    [--no-audio] [--nowplaying-dir DIR] [--scale S]\n"
+                    "                    [--no-audio] [--nowplaying-dir DIR] [--scale S] [--overlay]\n"
                     "                    [--record DIR [--fps N] [--seconds S]]\n");
 }
 
@@ -1144,6 +1500,7 @@ int main(int argc, char **argv) {
             if (i + 1 < argc && !strcmp(argv[i + 1], "song")) { O.fake_song = 1; i++; }
             else if (i + 1 < argc && argv[i + 1][0] != '-') O.fake_level = clampf(strtof(argv[++i], NULL), 0.f, 1.f);
         } else if (!strcmp(argv[i], "--no-audio")) O.no_audio = 1;
+        else if (!strcmp(argv[i], "--overlay")) O.overlay = 1;
         else if (!strcmp(argv[i], "--record") && i + 1 < argc) O.record = argv[++i];
         else if (!strcmp(argv[i], "--fps") && i + 1 < argc) O.fps = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--seconds") && i + 1 < argc) O.seconds = strtof(argv[++i], NULL);
@@ -1177,6 +1534,7 @@ int main(int argc, char **argv) {
 
     pick_drm_card();
     SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "0");
+    SDL_SetHint("SDL_APP_ID", "piplayer-orb");   /* Wayland app_id: the browser session matches its window rule on it */
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) != 0) {
         fprintf(stderr, "orb: SDL_Init failed: %s\n", SDL_GetError());
         return 1;
@@ -1190,9 +1548,17 @@ int main(int argc, char **argv) {
 
     Uint32 wflags = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN;
     int cw = 0, ch = 0;
-    if (!O.windowed) { wflags |= SDL_WINDOW_FULLSCREEN_DESKTOP; }
+    if (!O.windowed) {
+        wflags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+        /* KMSDRM sizes the window itself; a Wayland compositor wants a non-zero nominal size */
+        const char *drv = SDL_GetCurrentVideoDriver();
+        if (drv && strcmp(drv, "kmsdrm") != 0) { cw = 1280; ch = 720; }
+    }
     else { cw = O.ww; ch = O.wh; }
     SDL_Window *win = SDL_CreateWindow("piplayer-orb", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, cw, ch, wflags);
+    if (!win && !O.windowed) {   /* some drivers (Wayland) want a nominal size even for fullscreen-desktop */
+        win = SDL_CreateWindow("piplayer-orb", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, 1280, 720, wflags);
+    }
     if (!win) { fprintf(stderr, "orb: window failed: %s\n", SDL_GetError()); SDL_Quit(); return 1; }
     SDL_GLContext ctx = SDL_GL_CreateContext(win);
     if (!ctx) { fprintf(stderr, "orb: GL context failed: %s\n", SDL_GetError()); SDL_DestroyWindow(win); SDL_Quit(); return 1; }
@@ -1201,6 +1567,16 @@ int main(int argc, char **argv) {
     if (!snap && !vsync_ok) fprintf(stderr, "orb: vsync unavailable, falling back to timed loop\n");
 
     int W = 0, H = 0;
+    int compositor = !snap && strcmp(SDL_GetCurrentVideoDriver(), "kmsdrm") != 0 && strcmp(SDL_GetCurrentVideoDriver(), "offscreen") != 0;
+    if (compositor) {   /* Wayland/X11: wait (bounded) for the compositor to settle the fullscreen size */
+        int lw = -1, lh = -1, stable = 0;
+        for (int i = 0; i < 60 && stable < 6; i++) {
+            SDL_PumpEvents();
+            int tw, th; SDL_GL_GetDrawableSize(win, &tw, &th);
+            if (tw == lw && th == lh) stable++; else { stable = 0; lw = tw; lh = th; }
+            SDL_Delay(10);
+        }
+    }
     SDL_GL_GetDrawableSize(win, &W, &H);
     if (W < 16 || H < 16) { fprintf(stderr, "orb: bad drawable size %dx%d\n", W, H); return 1; }
     float refresh = 60.f;
@@ -1234,11 +1610,16 @@ int main(int argc, char **argv) {
     double ov_changed = -1000;
     tex_t t_title = {0}, t_artist = {0}, t_art = {0};
     int paused_now = 0;
-    char hint_name[128], hint_code[40] = "", hint_code_shown[40] = "x", hint_name_shown[128] = "";
+    char hint_name[128], hint_code[40] = "", hint_net[160] = "";
     device_name(hint_name, sizeof hint_name);
-    tex_t t_h1 = {0}, t_h2 = {0};
+    panel_t panel; memset(&panel, 0, sizeof panel);
+    unsigned hint_mask = 0;
+    double net_next = 0;
     float hint_a = 0;
-    double idle_since = 0;
+    tex_t t_ret = {0, 0, 0};          /* overlay: "press any key to return" */
+    double ov_input_px = 0;           /* overlay: accumulated pointer travel */
+    int first_w = W, first_h = H;
+    double idle_since = t0;   /* idle-hint clock starts now: the panel fades in ~5 s after launch */
     float streak_timer = snap ? 0.4f : 1.5f;
     double up_wait = 10, last_adj = tsim;
     double frame_acc = 0; int frame_n = 0;
@@ -1260,6 +1641,15 @@ int main(int argc, char **argv) {
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
             if (ev.type == SDL_QUIT) g_quit = 1;
+            if (O.overlay && !snap && now - t0 > 0.8) {   /* screensaver mode: any real input closes it */
+                if (ev.type == SDL_KEYDOWN || ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_MOUSEWHEEL || ev.type == SDL_FINGERDOWN) g_quit = 1;
+                if (ev.type == SDL_MOUSEMOTION) { ov_input_px += abs(ev.motion.xrel) + abs(ev.motion.yrel); if (ov_input_px > 10) g_quit = 1; }
+            }
+            if (compositor && ev.type == SDL_WINDOWEVENT && ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
+                int tw, th; SDL_GL_GetDrawableSize(win, &tw, &th);
+                /* layout is sized once; a changed output means "start over" (the supervisor restarts us) */
+                if (tw != first_w || th != first_h) { printf("orb: output size changed to %dx%d, exiting\n", tw, th); g_quit = 1; }
+            }
             if (O.windowed && !snap && ev.type == SDL_KEYDOWN && (ev.key.keysym.sym == SDLK_ESCAPE || ev.key.keysym.sym == SDLK_q)) g_quit = 1;
         }
 
@@ -1272,6 +1662,8 @@ int main(int argc, char **argv) {
         if (now >= np_next) {
             np_poll(&cur);
             code_poll(hint_code, sizeof hint_code);
+            hint_mask = O.overlay ? 0 : sources_detect();
+            if (now >= net_next) { net_line(hint_net, sizeof hint_net); net_next = now + 5.0; }
             np_next = now + 1.0;
         }
         if (cur.valid && (!shown.valid || strcmp(cur.key, shown.key) != 0)) {
@@ -1304,7 +1696,7 @@ int main(int argc, char **argv) {
         ov_a += (ov_tgt - ov_a) * (1.f - expf(-dt * (ov_tgt > ov_a ? 2.2f : 4.0f)));
         dim_tgt = shown.valid && paused_now ? 0.55f : 1.f;
         dim += (dim_tgt - dim) * (1.f - expf(-dt * 1.5f));
-        cy_frac += ((shown.valid ? 0.445f : 0.5f) - cy_frac) * (1.f - expf(-dt * 1.2f));
+        cy_frac += ((shown.valid ? 0.445f : (hint_a > 0.05f ? 0.475f : 0.5f)) - cy_frac) * (1.f - expf(-dt * 1.2f));
 
         /* animation clocks: continuous, speed modulated by audio */
         float speed = 1.0f + 0.9f * energy + 0.5f * mid;
@@ -1432,44 +1824,33 @@ int main(int argc, char **argv) {
                 draw_quad();
             }
         }
-        /* idle hint */
+        /* idle panel: device name + every way to connect (see panel_build) */
         {
             int idle = !cur.valid && !shown.valid;
             if (!idle) idle_since = now;
-            float htgt = (idle && now - idle_since > 5.0 && have_fonts) ? 0.75f : 0.f;
-            hint_a += (htgt - hint_a) * (1.f - expf(-dt * (htgt > hint_a ? 0.7f : 3.0f)));
-            if (hint_a > 0.004f && (strcmp(hint_code, hint_code_shown) || strcmp(hint_name, hint_name_shown) || !t_h1.tex)) {
-                tex_free(&t_h1); tex_free(&t_h2);
-                snprintf(hint_code_shown, sizeof hint_code_shown, "%s", hint_code);
-                snprintf(hint_name_shown, sizeof hint_name_shown, "%s", hint_name);
-                char l1[300], l2[200];
-                snprintf(l1, sizeof l1, "Cast from YouTube Music \xE2\x86\x92 %s", hint_name);
-                if (hint_code[0]) snprintf(l2, sizeof l2, "or AirPlay / Bluetooth  \xC2\xB7  TV code: %s", hint_code);
-                else snprintf(l2, sizeof l2, "or AirPlay / Bluetooth");
-                SDL_Color c1 = {150, 165, 205, 255}, c2 = {105, 118, 155, 255};
-                t_h1 = render_line(l1, f_artist, f_artist_cjk, (int)(W * 0.8f), c1);
-                t_h2 = render_line(l2, f_small, f_artist_cjk, (int)(W * 0.8f), c2);
+            float htgt = (idle && now - idle_since > 5.0 && have_fonts && !O.overlay) ? 1.f : 0.f;
+            hint_a += (htgt - hint_a) * (1.f - expf(-dt * (htgt > hint_a ? 0.7f : 6.0f)));
+            if (hint_a > 0.004f) {
+                panel_build(&panel, hint_mask, hint_name, hint_code, hint_net, W, H);
+                panel_draw(&panel, W, H, hint_a);
             }
-            if (hint_a > 0.004f && (t_h1.tex || t_h2.tex)) {
-                glEnable(GL_BLEND);
-                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-                glUseProgram(P_tex.prog);
-                bind_quad();
-                glActiveTexture(GL_TEXTURE0);
-                glUniform1i(P_tex.u[3], 0);
-                glUniform2f(P_tex.u[1], (float)W, (float)H);
-                glUniform1f(P_tex.u[2], 0.f); glUniform1f(P_tex.u[5], 0.f);
-                float y = floorf(H * 0.895f);
-                if (t_h1.tex) {
-                    glBindTexture(GL_TEXTURE_2D, t_h1.tex);
-                    glUniform4f(P_tex.u[0], floorf((W - t_h1.w) * 0.5f), y, (float)t_h1.w, (float)t_h1.h);
-                    glUniform1f(P_tex.u[4], hint_a); draw_quad();
-                    y += t_h1.h + 0.008f * H;
+            if (O.overlay && have_fonts) {
+                if (!t_ret.tex) {
+                    SDL_Color c = {150, 165, 205, 255};
+                    t_ret = render_line("Press any key to return", f_artist, NULL, (int)(W * 0.8f), c);
                 }
-                if (t_h2.tex) {
-                    glBindTexture(GL_TEXTURE_2D, t_h2.tex);
-                    glUniform4f(P_tex.u[0], floorf((W - t_h2.w) * 0.5f), floorf(y), (float)t_h2.w, (float)t_h2.h);
-                    glUniform1f(P_tex.u[4], hint_a); draw_quad();
+                float k = (float)tsim;
+                float a = clampf((k - 1.0f) / 0.8f, 0.f, 1.f) * (1.f - clampf((k - 6.0f) / 1.5f, 0.f, 1.f));
+                if (a > 0.004f && t_ret.tex) {
+                    glEnable(GL_BLEND);
+                    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                    glUseProgram(P_tex.prog);
+                    bind_quad();
+                    glActiveTexture(GL_TEXTURE0);
+                    glUniform1i(P_tex.u[3], 0);
+                    glUniform2f(P_tex.u[1], (float)W, (float)H);
+                    glUniform1f(P_tex.u[2], 0.f); glUniform1f(P_tex.u[5], 0.f);
+                    panel_quad(&t_ret, (W - t_ret.w) * 0.5f, H * 0.93f, a * 0.8f);
                 }
             }
         }
@@ -1526,12 +1907,14 @@ int main(int argc, char **argv) {
     }
 
     audio_stop(&A);
-    tex_free(&t_title); tex_free(&t_artist); tex_free(&t_art); tex_free(&t_h1); tex_free(&t_h2);
+    tex_free(&t_title); tex_free(&t_artist); tex_free(&t_art); tex_free(&t_ret); panel_free(&panel);
     if (f_title) TTF_CloseFont(f_title);
     if (f_artist) TTF_CloseFont(f_artist);
     if (f_title_cjk) TTF_CloseFont(f_title_cjk);
     if (f_artist_cjk) TTF_CloseFont(f_artist_cjk);
     if (f_small) TTF_CloseFont(f_small);
+    if (f_name) TTF_CloseFont(f_name);
+    if (f_label) TTF_CloseFont(f_label);
     if (TTF_WasInit()) TTF_Quit();
     IMG_Quit();
     SDL_GL_DeleteContext(ctx);

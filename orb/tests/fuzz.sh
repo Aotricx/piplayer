@@ -27,7 +27,7 @@ cases = {
  "arthuge": b'{"state":"playing","title":"art","art":"' + b"/"*2000 + b'"}',
  "ctrl": b'{"state":"playing","title":"a\x01\x02\n\tb"}',
  "trunc_utf": b'{"state":"playing","title":"' + "é".encode()*600 + b'"}',
- "cjklong": ('{"state":"playing","title":"'+"夜に駆ける"*100+'","artist":"'+"x"*500+'"}').encode(),
+ "cjklong": ('{"state":"playing","title":"'+"星屑の帰り道"*100+'","artist":"'+"x"*500+'"}').encode(),
  "trailing": b'{"state":"playing","title":"t"}garbage{{{',
  "dupkeys": b'{"state":"playing","state":"paused","title":1,"artist":null,"art":[]}',
 }
@@ -59,6 +59,28 @@ for i,g in enumerate(cases):
     r=subprocess.run(["./orb_asan","--snapshot","/tmp/fzc.png","--frames","420","--no-audio","--windowed","640x400","--nowplaying-dir","/tmp/fzc"],capture_output=True)
     assert r.returncode==0, (i, r.stderr[-500:])
 print("CODE FUZZ OK")
+PY
+# sources.json / input.json garbage: the idle panel must render without faults (ASan/UBSan)
+python3 - <<'PY'
+import subprocess, os
+junk = [b"", b"{", b"\0"*50, b'{"youtube":', b'{"youtube" true}', b'{"youtube":tru', b'{"keyboard":true' + b" "*5000,
+        b'"youtube":true,"youtube":false', b"x"*70000, b'{"browser":true,"keyboard":"yes"}', b"\xff\xfe"*400,
+        b'{"spotify":  \n\t true , "upnp":false}', b'["youtube",true]']
+os.makedirs("/tmp/fzs", exist_ok=True)
+base = ["./orb_asan", "--snapshot", "/tmp/fzs.png", "--frames", "420", "--no-audio", "--windowed", "640x400", "--nowplaying-dir", "/tmp/fzs"]
+open("/tmp/fzs/cast-pairing-code.txt", "wb").write(b"YouTube: 123456789012\n")
+for i, j in enumerate(junk):
+    for n in ("sources.json", "input.json"):
+        open("/tmp/fzs/" + n, "wb").write(j)
+    r = subprocess.run(base, capture_output=True, env=dict(os.environ, PIPLAYER_NAME="N" * 100 + "夜"))
+    assert r.returncode == 0, (i, r.stderr[-500:])
+# every source on + hostile device names: truncation path, no overflow
+open("/tmp/fzs/sources.json", "w").write('{"youtube":true,"spotify":true,"airplay":true,"bluetooth":true,"upnp":true,"browser":true}')
+open("/tmp/fzs/input.json", "w").write('{"keyboard":true}')
+for nm in ("A" * 100, "星屑の帰り道" * 30, "x\ty\x01z", " "):
+    r = subprocess.run(base, capture_output=True, env=dict(os.environ, PIPLAYER_NAME=nm))
+    assert r.returncode == 0, (nm, r.stderr[-500:])
+print("SOURCES FUZZ OK")
 PY
 # one more: each file alone
 for f in $(ls /tmp/fz/nowplaying-*.json | head -40); do
