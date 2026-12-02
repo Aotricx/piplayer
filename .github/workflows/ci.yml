@@ -23,13 +23,17 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install shellcheck
         run: sudo apt-get update && sudo apt-get install -y shellcheck
-      - name: shellcheck (everything except orb tests)
+      - name: shellcheck (installers, builder, helper, component scripts)
         run: |
           shellcheck -x -P SCRIPTDIR --severity=warning \
-            piplayer build/*.sh .github/scripts/*.sh \
-            audio/install.sh cast/install.sh cast/bin/*.sh orb/install.sh audio/bin/piplayer-*
-      - name: shellcheck (orb test scripts)
-        run: shellcheck -x --severity=warning orb/tests/*.sh docs/media/render.sh
+            piplayer build/*.sh build/tests/*.sh .github/scripts/*.sh \
+            audio/install.sh cast/install.sh cast/bin/*.sh orb/install.sh audio/bin/piplayer-* \
+            connect/install.sh connect/bin/piplayer-* \
+            browser/install.sh browser/bin/piplayer-{browser-session,browser-stop,mode,orb-overlay,session-apps}
+      - name: shellcheck (test and media scripts)
+        run: shellcheck -x --severity=warning orb/tests/*.sh browser/tests/e2e/*.sh connect/tests/*.sh docs/media/render.sh
+      - name: host tool tests (config handling, ./piplayer helper)
+        run: bash build/tests/test_host.sh
 
   components:
     # Each component installer runs in a clean debian:trixie container, exactly as the
@@ -42,7 +46,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        component: [audio, cast, orb]
+        component: [audio, cast, orb, browser, connect]
     steps:
       - name: Bootstrap container
         run: apt-get update && apt-get install -y --no-install-recommends ca-certificates git
@@ -65,6 +69,20 @@ jobs:
           for f in src/*.js; do node --check "$f"; done
           node -e "import('yt-cast-receiver').then(m => { if (!m.Constants) process.exit(1); console.log('yt-cast-receiver loads'); })"
           which mpv
+      - name: connect tests (unit)
+        if: matrix.component == 'connect'
+        # connect/tests/container-stack.sh is a manual rig (PipeWire + real receivers on a network).
+        run: |
+          python3 -m unittest discover -v -s connect/tests -p 'test_*.py'
+          /opt/piplayer/connect/go-librespot --help >/dev/null
+          which gmediarender
+      - name: browser tests (unit + D-Bus)
+        if: matrix.component == 'browser'
+        # The real-uinput tests are opt-in (PIPLAYER_TEST_UINPUT=1); the end-to-end run is the
+        # browser-e2e job below.
+        run: |
+          cd browser/tests
+          dbus-run-session -- python3 -m unittest -v test_input test_mpris
       - name: orb tests (ASan/UBSan fuzz + snapshots)
         if: matrix.component == 'orb'
         run: |
@@ -72,6 +90,22 @@ jobs:
           ln -s "$GITHUB_WORKSPACE/orb" /src
           bash orb/tests/fuzz.sh
           bash orb/tests/snap.sh
+
+  browser-e2e:
+    # Browser mode against the real units in a privileged systemd container (headless labwc +
+    # Chromium): display hand-over, hotkeys, crash/hang fallbacks, screensaver, audio, now-playing
+    # and the profile surviving a restart. Takes about 5 minutes.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: End-to-end
+        run: browser/tests/e2e/ci.sh "$RUNNER_TEMP/shots"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: browser-e2e-screenshots
+          path: ${{ runner.temp }}/shots
 
   image:
     # Full image build with a throwaway config + verify-image.sh. Needs ~15 GB of scratch,
