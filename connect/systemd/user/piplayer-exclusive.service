@@ -1,0 +1,15 @@
+[Unit]
+Description=PiPlayer one-source-at-a-time arbiter
+After=piplayer-spotify.service piplayer-upnp.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/piplayer/piplayer.env
+ExecStartPre=/usr/bin/install -d -m 0755 %t/piplayer
+ExecStart=/usr/bin/python3 -u /opt/piplayer/connect/exclusive.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

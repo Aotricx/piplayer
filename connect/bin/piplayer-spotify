@@ -1,0 +1,50 @@
+#!/bin/bash
+# Render the go-librespot config (device name from PIPLAYER_NAME) and exec it.
+# Spotify Connect via Zeroconf: the Pi shows up in the Spotify app on the same network;
+# the first account that connects is remembered (credentials persist in $CFG/state.json).
+set -eu
+shopt -u patsub_replacement 2>/dev/null || true
+NAME="${PIPLAYER_NAME:-PiPlayer}"
+NAME=$(printf '%s' "$NAME" | tr -d '\000-\037')
+[ -n "$NAME" ] || NAME=PiPlayer
+Q=${NAME//\'/\'\'}                       # YAML single-quoted scalar escaping
+PORT="${PIPLAYER_SPOTIFY_API_PORT:-3678}"
+BITRATE="${PIPLAYER_SPOTIFY_BITRATE:-320}"
+VOL="${PIPLAYER_SPOTIFY_INITIAL_VOLUME:-70}"
+MDNS="${PIPLAYER_SPOTIFY_MDNS:-avahi}"   # avahi (system daemon) | builtin
+CFG="${XDG_STATE_HOME:-$HOME/.local/state}/piplayer/spotify"
+install -d -m 0700 "$CFG"
+
+# go-librespot exits if it cannot reach Spotify's resolver: don't spin before Wi-Fi is up (<=60 s)
+for _ in $(seq 60); do ip -4 -o addr show scope global 2>/dev/null | grep -q . && break; sleep 1; done
+
+# the system avahi-daemon starts in parallel with the user manager; wait for it (<=60 s)
+if [ "$MDNS" = avahi ]; then
+  for _ in $(seq 60); do [ -S /run/avahi-daemon/socket ] && break; sleep 1; done
+fi
+
+cat > "$CFG/config.yml.new" <<YML
+log_level: info
+log_disable_timestamp: true
+device_name: '$Q'
+device_type: speaker
+audio_backend: pulseaudio
+audio_device: ''
+bitrate: $BITRATE
+initial_volume: $VOL
+normalisation_disabled: false
+normalisation_pregain: 0
+zeroconf_enabled: true
+zeroconf_backend: $MDNS
+credentials:
+  type: zeroconf
+  zeroconf:
+    persist_credentials: true
+server:
+  enabled: true
+  address: 127.0.0.1
+  port: $PORT
+  image_size: large
+YML
+mv "$CFG/config.yml.new" "$CFG/config.yml"
+exec /opt/piplayer/connect/go-librespot --config_dir "$CFG"

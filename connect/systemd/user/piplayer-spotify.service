@@ -1,0 +1,15 @@
+[Unit]
+Description=PiPlayer Spotify Connect receiver (go-librespot)
+After=pipewire.service pipewire-pulse.service wireplumber.service
+StartLimitIntervalSec=0
+Wants=pipewire-pulse.service
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/piplayer/piplayer.env
+ExecStart=/opt/piplayer/connect/piplayer-spotify
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

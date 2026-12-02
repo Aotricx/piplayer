@@ -1,0 +1,23 @@
+#!/bin/bash
+# UPnP/DLNA audio renderer (gmediarender -> PipeWire via the pulse API).
+# Friendly name from PIPLAYER_NAME; UUID persists so controllers don't see a new device
+# after every restart.
+set -eu
+NAME="${PIPLAYER_NAME:-PiPlayer}"
+NAME=$(printf '%s' "$NAME" | tr -d '\000-\037')
+[ -n "$NAME" ] || NAME=PiPlayer
+PORT="${PIPLAYER_UPNP_PORT:-49494}"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/piplayer"
+UUIDF="${PIPLAYER_UPNP_UUID_FILE:-$STATE/upnp-uuid}"
+install -d -m 0755 "$(dirname "$UUIDF")"
+if ! grep -qE '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' "$UUIDF" 2>/dev/null; then
+  cat /proc/sys/kernel/random/uuid > "$UUIDF.new"
+  mv "$UUIDF.new" "$UUIDF"
+fi
+# libupnp binds to the interface address at start-up: wait for a global IPv4 (<=60 s)
+for _ in $(seq 60); do ip -4 -o addr show scope global 2>/dev/null | grep -q . && break; sleep 1; done
+ARGS=(--friendly-name "$NAME" --uuid "$(cat "$UUIDF")" --port "$PORT"
+      --gstout-audiosink=pulsesink --gstout-buffer-duration="${PIPLAYER_UPNP_BUFFER_SECS:-3}"
+      --mime-filter audio --logfile stdout)
+[ -z "${PIPLAYER_UPNP_IFACE:-}" ] || ARGS+=(--interface-name "$PIPLAYER_UPNP_IFACE")
+exec /usr/bin/gmediarender "${ARGS[@]}"

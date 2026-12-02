@@ -1,0 +1,15 @@
+[Unit]
+Description=PiPlayer UPnP now-playing writer
+After=piplayer-upnp.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/piplayer/piplayer.env
+ExecStartPre=/usr/bin/install -d -m 0755 %t/piplayer
+ExecStart=/usr/bin/python3 -u /opt/piplayer/connect/upnp_meta.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

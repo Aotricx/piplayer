@@ -1,0 +1,18 @@
+[Unit]
+Description=PiPlayer UPnP/DLNA renderer (gmediarender)
+After=pipewire.service pipewire-pulse.service wireplumber.service
+StartLimitIntervalSec=0
+Wants=pipewire-pulse.service
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/piplayer/piplayer.env
+ExecStart=/opt/piplayer/connect/piplayer-upnp
+# gmediarender ignores SIGTERM (it only exits on SIGINT); without this a stop/restart hangs 90 s
+KillSignal=SIGINT
+TimeoutStopSec=5
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
